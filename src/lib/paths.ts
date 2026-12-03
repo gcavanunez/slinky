@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { Config, Context, Data, Effect, Layer, Option, Schema } from "effect";
 import { ConfigFileError, errorDetail, isMissingFile, SlinkyConfig, version } from "../domain/model.ts";
 import type { DiffPager, FleetMember, ThemeId } from "../domain/model.ts";
+import type { SkillMirror } from "../domain/reconcile-plan.ts";
 import { resolveEditor } from "./editor.ts";
 import type { EditorCommand } from "./editor.ts";
 
@@ -110,6 +111,12 @@ function resolveRepo(slinkyConfig: string, envRepo: Option.Option<string>, loade
   return found === null ? RepoResolution.NotFound() : RepoResolution.Found({ repo: found });
 }
 
+export function skillMirrorsFor(home: string): ReadonlyArray<SkillMirror> {
+  const claude: SkillMirror = { id: "claude", dir: join(home, ".claude", "skills") };
+  const gemini: SkillMirror = { id: "gemini", dir: join(home, ".gemini", "config", "skills") };
+  return existsSync(join(home, ".gemini")) ? [claude, gemini] : [claude];
+}
+
 export interface PathsInterface {
   readonly home: string;
   /** Config written by `slinky init` / `slinky bootstrap --clone`. */
@@ -118,6 +125,11 @@ export interface PathsInterface {
   readonly agentsSkills: string;
   /** Claude Code reads this dir; entries should be relative symlinks into ~/.agents/skills. */
   readonly claudeSkills: string;
+  /**
+   * Agent skill dirs kept in step with ~/.agents/skills through relative symlinks:
+   * ~/.claude/skills always, and Antigravity's ~/.gemini/config/skills when ~/.gemini exists.
+   */
+  readonly skillMirrors: ReadonlyArray<SkillMirror>;
   /** opencode also reads this dir (in addition to ~/.agents/skills). */
   readonly opencodeSkills: string;
   /** Machine-global skills.sh lock file. */
@@ -218,6 +230,7 @@ export class Paths extends Context.Service<Paths, PathsInterface>()("slinky/Path
         slinkyConfig,
         agentsSkills: join(home, ".agents", "skills"),
         claudeSkills: join(home, ".claude", "skills"),
+        skillMirrors: skillMirrorsFor(home),
         opencodeSkills: join(home, ".opencode", "skills"),
         skillLock: Option.match(xdgStateHome, {
           onNone: () => join(home, ".agents", ".skill-lock.json"),

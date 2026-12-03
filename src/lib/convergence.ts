@@ -19,6 +19,7 @@ import { dirname, join, posix, resolve } from "node:path";
 import { Cause, Effect, Exit, Schema } from "effect";
 import { alignStateForTransition, alignStateWithManifest, errorDetail, ExternalToolError, isMissingFile, Manifest, OperationFailed, withSkillEnabled } from "../domain/model.ts";
 import type { State } from "../domain/model.ts";
+import { actionVerb, describeAction, mirrorLabel } from "../domain/reconcile-plan.ts";
 import type { Plan } from "../domain/reconcile-plan.ts";
 import { findUnindexedSkills } from "./adopt.ts";
 import { assertGitRoot, conflictedPaths, requireCleanWorktree, requireUpstream, runGit, temporaryWorktree, tryGit } from "./git.ts";
@@ -193,7 +194,7 @@ const renderReconciliation = Effect.fn("Convergence.renderReconciliation")(funct
   for (const warning of plan.warnings) yield* message(options.onEvent, `warn: ${warning}`, "warning");
   if (options.dryRun) {
     if (plan.actions.length === 0) yield* message(options.onEvent, "nothing to do");
-    for (const action of plan.actions) yield* message(options.onEvent, `would ${action.type} ${action.skill}`);
+    for (const action of plan.actions) yield* message(options.onEvent, `would ${describeAction(action)}`);
     return;
   }
   if (!applied) return;
@@ -231,9 +232,9 @@ const prepareRetirement = Effect.fn("Convergence.prepareRetirement")(function* (
   const { repo } = yield* HostRepo;
   const observation = yield* observe();
   const removalState = removed.reduce((current, name) => withSkillEnabled(manifest, current, name, false), state);
-  const fullPlan = planInstallation(manifest, removalState, observation, repo, paths.agentsSkills, paths.claudeSkills, { force: options.force ?? false });
+  const fullPlan = planInstallation(manifest, removalState, observation, repo, paths.agentsSkills, paths.skillMirrors, { force: options.force ?? false });
   const names = new Set(removed);
-  const retirementRank = (action: Plan["actions"][number]): number => (action.type === "remove-agents" ? 0 : action.type === "remove-claude" ? 1 : 2);
+  const retirementRank = (action: Plan["actions"][number]): number => (action.type === "remove-agents" ? 0 : action.type === "remove-mirror" ? 1 : 2);
   const plan = {
     actions: fullPlan.actions
       .filter((action) => names.has(action.skill))
@@ -244,8 +245,8 @@ const prepareRetirement = Effect.fn("Convergence.prepareRetirement")(function* (
           if (options.restoreDrift && meta?.origin === "vendor" && live?.kind === "dir") return { type: "remove-agents" as const, skill: action.skill };
           return live?.kind === "symlink" || live?.kind === "broken-symlink" ? { ...action, expectedTarget: live.resolved } : action;
         }
-        if (action.type === "remove-claude") {
-          const live = observation.claude[action.skill];
+        if (action.type === "remove-mirror") {
+          const live = observation[action.mirror]?.[action.skill];
           return live?.kind === "symlink" || live?.kind === "broken-symlink" ? { ...action, expectedTarget: live.resolved } : action;
         }
         return action;
@@ -269,13 +270,15 @@ const prepareRetirement = Effect.fn("Convergence.prepareRetirement")(function* (
     if ((live?.kind === "symlink" || live?.kind === "broken-symlink") && live.resolved !== repoPath && !generated && !options.force) {
       return yield* bail(`${name}: ~/.agents/skills symlink is not owned by this catalog; inspect it or use --force`);
     }
-    const claude = observation.claude[name];
-    const expectedClaudeTarget = resolve(paths.agentsSkills, name);
-    if ((claude?.kind === "symlink" || claude?.kind === "broken-symlink") && claude.resolved !== expectedClaudeTarget && !options.force) {
-      return yield* bail(`${name}: ~/.claude/skills symlink targets ${claude.resolved ?? "a missing path"}, expected ${expectedClaudeTarget}; inspect it or use --force`);
+    const expectedMirrorTarget = resolve(paths.agentsSkills, name);
+    for (const mirror of paths.skillMirrors) {
+      const entry = observation[mirror.id]?.[name];
+      if ((entry?.kind === "symlink" || entry?.kind === "broken-symlink") && entry.resolved !== expectedMirrorTarget && !options.force) {
+        return yield* bail(`${name}: ${mirrorLabel(mirror.id)} symlink targets ${entry.resolved ?? "a missing path"}, expected ${expectedMirrorTarget}; inspect it or use --force`);
+      }
     }
   }
-  if (options.dryRun) for (const action of plan.actions) yield* message(options.onEvent, `would ${action.type} retired skill ${action.skill}`);
+  if (options.dryRun) for (const action of plan.actions) yield* message(options.onEvent, `would ${actionVerb(action)} retired skill ${action.skill}`);
   return plan;
 });
 
@@ -659,8 +662,9 @@ const snapshotLocalSave = Effect.fn("Convergence.snapshotLocalSave")(function* (
       const indexBackup = join(directory, "index");
       copyFileSync(indexPath, indexBackup);
       const retiredPaths = retirement.plan.actions.flatMap((action, index) => {
-        if (action.type !== "remove-agents" && action.type !== "remove-claude") return [];
-        const base = action.type === "remove-agents" ? paths.agentsSkills : paths.claudeSkills;
+        if (action.type !== "remove-agents" && action.type !== "remove-mirror") return [];
+        const base = action.type === "remove-agents" ? paths.agentsSkills : paths.skillMirrors.find((mirror) => mirror.id === action.mirror)?.dir;
+        if (base === undefined) return [];
         return [snapshotRetiredPath(join(base, action.skill), join(directory, `retired-${index}`))];
       });
       return {

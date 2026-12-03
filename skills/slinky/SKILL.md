@@ -53,7 +53,8 @@ skills host
           │
           └─ slinky sync
              ├─ ~/.agents/skills
-             └─ ~/.claude/skills
+             ├─ ~/.claude/skills           symlinks for Claude Code
+             └─ ~/.gemini/config/skills    symlinks for Antigravity (when ~/.gemini exists)
 
 slinky link ──────────────> project-local skill directories
 ```

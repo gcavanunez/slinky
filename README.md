@@ -4,7 +4,8 @@
 skills host                          global agent stores
 ├─ skills/              ┐            ~/.agents/skills/
 ├─ vendor/              ├─ slinky ─> ~/.claude/skills/
-└─ skills.manifest.json ┘            project-local skills
+└─ skills.manifest.json ┘            ~/.gemini/config/skills/
+                                     project-local skills
 ```
 
 Slinky keeps your coding-agent skills in one versioned repository and reconciles them into the global stores agents read from. Skills you write live in `skills/`; skills you pull from others are vendored under `vendor/` with their upstream provenance, so they can be updated, diffed, and shared across machines through git.
@@ -87,6 +88,7 @@ One catalog tree on the left, the selected skill's documentation on the right.
 - **Local skills** in `skills/` are symlinked into `~/.agents/skills`. When invocation metadata is needed, the symlink points to a generated copy refreshed during reconciliation.
 - **Vendor skills** in `vendor/` are committed baselines, copied into the store so `npx skills` can update them; `slinky update` shows you the diff before anything changes in the catalog.
 - **Profiles** in the manifest are shared enabled sets; a machine following one gets its edits on sync, and can still enable or disable a skill for itself. **Machine state** (`.local/state.json`, gitignored) records what this machine follows or disables, and which projects have links.
+- **Mirrors**: every enabled skill also gets a relative symlink in `~/.claude/skills` for Claude Code and, on machines with `~/.gemini`, in `~/.gemini/config/skills` for Antigravity. Disabling a skill removes it from all of them.
 - **Project links** copy or symlink a catalog skill into another repository, excluded from that repo's git by default.
 
 ### Automatic invocation

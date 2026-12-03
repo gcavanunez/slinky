@@ -21,6 +21,7 @@ import {
   withSkillEnabled,
 } from "../domain/model.ts";
 import type { InvocationMode } from "../domain/model.ts";
+import { describeAction } from "../domain/reconcile-plan.ts";
 import { ManifestStore } from "./manifest.ts";
 import { applyUnlink, linkSkill, prepareUnlink, unlinkSkill } from "./linker.ts";
 import type { LinkOptions } from "./linker.ts";
@@ -45,7 +46,7 @@ const changeState = Effect.fn("Catalog.changeState")(function* (manifest: Manife
   const plan = yield* observeAndPlan(manifest, next, { force: options.force ?? false });
   if (options.dryRun) {
     return {
-      messages: plan.actions.map((action) => `${action.type} ${action.skill}`),
+      messages: plan.actions.map(describeAction),
       warnings: plan.warnings,
       dryRun: true,
     } satisfies ActionResult;

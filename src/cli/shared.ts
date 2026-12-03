@@ -9,6 +9,7 @@ import { layerRepo } from "../lib/layers.ts";
 import { ManifestStore } from "../lib/manifest.ts";
 import { Paths } from "../lib/paths.ts";
 import type { HostRepo } from "../lib/paths.ts";
+import { describeAction } from "../domain/reconcile-plan.ts";
 import { reconcileCatalog } from "../lib/reconcile.ts";
 import type { GitHub } from "../lib/update.ts";
 import { c } from "./render.ts";
@@ -39,7 +40,7 @@ export const runSyncCmd = Effect.fn("Cli.runSync")(function* (manifest: Manifest
   for (const w of plan.warnings) console.log(c.yellow(`warn: ${w}`));
   if (options.dryRun) {
     if (plan.actions.length === 0) console.log("nothing to do");
-    for (const a of plan.actions) console.log(`would ${a.type} ${a.skill}`);
+    for (const a of plan.actions) console.log(`would ${describeAction(a)}`);
     return;
   }
   if (!applied) return;

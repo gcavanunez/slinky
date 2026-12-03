@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Schema } from "effect";
@@ -843,6 +843,28 @@ describe("remote catalog sync", () => {
     if (again.exitCode !== 0) throw new Error(`${again.stderr.toString()}\n${again.stdout.toString()}`);
     expect(again.stdout.toString()).toContain("all live vendor skills already match the catalog");
   }, 30_000);
+
+  test("sync mirrors skills into antigravity's ~/.gemini/config/skills only when ~/.gemini exists", () => {
+    const f = fixture();
+    const geminiFoo = join(f.home, ".gemini", "config", "skills", "foo");
+    const synced = runCli(f.host, f.home, ["sync"]);
+    if (synced.exitCode !== 0) throw new Error(`${synced.stderr.toString()}\n${synced.stdout.toString()}`);
+    expect(existsSync(join(f.home, ".gemini"))).toBe(false);
+
+    mkdirSync(join(f.home, ".gemini"));
+    const mirrored = runCli(f.host, f.home, ["sync"]);
+
+    if (mirrored.exitCode !== 0) throw new Error(`${mirrored.stderr.toString()}\n${mirrored.stdout.toString()}`);
+    expect(mirrored.stdout.toString()).toContain("linked ~/.gemini/config/skills/foo");
+    expect(readlinkSync(geminiFoo)).toBe(join("..", "..", "..", ".agents", "skills", "foo"));
+    expect(realpathSync(geminiFoo)).toBe(realpathSync(join(f.host, "skills", "foo")));
+    expect(lstatSync(join(f.home, ".claude", "skills", "foo")).isSymbolicLink()).toBe(true);
+    expect(runCli(f.host, f.home, ["disable", "foo", "--dry-run"]).stdout.toString()).toContain("would remove-gemini foo");
+
+    expect(runCli(f.host, f.home, ["disable", "foo"]).exitCode).toBe(0);
+    expect(() => lstatSync(geminiFoo)).toThrow();
+    expect(lstatSync(join(f.home, ".gemini", "config", "skills", "bar")).isSymbolicLink()).toBe(true);
+  });
 
   test("sync removes a disabled vendor after restoring its drift", () => {
     const f = fixture();

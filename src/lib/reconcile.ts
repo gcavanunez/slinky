@@ -2,8 +2,8 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, re
 import { dirname, join, resolve } from "node:path";
 import { Effect, Match } from "effect";
 import type { LiveEntry } from "../domain/catalog-inspection.ts";
-import { claudeRelTarget, planSync } from "../domain/reconcile-plan.ts";
-import type { Action, Observation, Plan } from "../domain/reconcile-plan.ts";
+import { mirrorLabel, mirrorRelTarget, planSync } from "../domain/reconcile-plan.ts";
+import type { Action, Observation, Plan, SkillMirror } from "../domain/reconcile-plan.ts";
 import type { Manifest, State } from "../domain/model.ts";
 import { invocationPreference, isSkillEnabled } from "../domain/model.ts";
 import { contentHash } from "./hash.ts";
@@ -48,7 +48,9 @@ function observeDir(dir: string): Record<string, LiveEntry> {
 /** Observe the live global skill dirs. */
 export const observe = Effect.fn("Reconcile.observe")(function* () {
   const paths = yield* Paths;
-  return { agents: observeDir(paths.agentsSkills), claude: observeDir(paths.claudeSkills) } satisfies Observation;
+  const observation: Observation = { agents: observeDir(paths.agentsSkills), claude: observeDir(paths.claudeSkills) };
+  for (const mirror of paths.skillMirrors) observation[mirror.id] = observeDir(mirror.dir);
+  return observation;
 });
 
 export interface ApplyResult {
@@ -56,11 +58,12 @@ export interface ApplyResult {
   skipped: string[];
 }
 
-function applySync(agentsSkills: string, claudeSkills: string, plan: Plan, opts: { force?: boolean }): ApplyResult {
+function applySync(agentsSkills: string, mirrors: ReadonlyArray<SkillMirror>, plan: Plan, opts: { force?: boolean }): ApplyResult {
   const done: string[] = [];
   const skipped: string[] = [];
   mkdirSync(agentsSkills, { recursive: true });
-  mkdirSync(claudeSkills, { recursive: true });
+  for (const mirror of mirrors) mkdirSync(mirror.dir, { recursive: true });
+  const mirrorDir = (id: SkillMirror["id"]) => mirrors.find((mirror) => mirror.id === id)?.dir;
 
   // force: true tolerates missing paths; real removal failures surface as defects.
   const rmIfExists = (p: string) => rmSync(p, { recursive: true, force: true });
@@ -76,12 +79,13 @@ function applySync(agentsSkills: string, claudeSkills: string, plan: Plan, opts:
     const current = observeEntry(path);
     return current.kind === "missing" || ((current.kind === "symlink" || current.kind === "broken-symlink") && current.resolved === target);
   };
-  const hideOwnedClaudeLink = (skill: string): void => {
-    const path = join(claudeSkills, skill);
-    const target = resolve(claudeSkills, claudeRelTarget(skill));
-    if (!stillExpectedSymlink(path, target)) return;
-    rmIfExists(path);
-    done.push(`removed ~/.claude/skills/${skill} after canonical replacement was refused`);
+  const hideOwnedMirrorLinks = (skill: string): void => {
+    for (const mirror of mirrors) {
+      const path = join(mirror.dir, skill);
+      if (!stillExpectedSymlink(path, resolve(mirror.dir, mirrorRelTarget(mirror.id, skill)))) continue;
+      rmIfExists(path);
+      done.push(`removed ${mirrorLabel(mirror.id)}/${skill} after canonical replacement was refused`);
+    }
   };
 
   const applyAction = Match.type<Action>().pipe(
@@ -112,18 +116,23 @@ function applySync(agentsSkills: string, claudeSkills: string, plan: Plan, opts:
       }
       done.push(`configured invocation for ${a.skill}`);
     }),
-    Match.discriminator("type")("remove-claude", (a) => {
-      const claudePath = join(claudeSkills, a.skill);
+    Match.discriminator("type")("remove-mirror", (a) => {
+      const dir = mirrorDir(a.mirror);
+      if (dir === undefined) {
+        skipped.push(`${a.skill}: ${a.mirror} mirror is not active on this machine`);
+        return;
+      }
+      const mirrorPath = join(dir, a.skill);
       if (skipped.some((message) => message.startsWith(`${a.skill}:`))) {
-        skipped.push(`${a.skill}: skipped claude removal after canonical removal was refused`);
+        skipped.push(`${a.skill}: skipped ${a.mirror} removal after canonical removal was refused`);
         return;
       }
-      if (a.expectedTarget && !stillExpectedSymlink(claudePath, a.expectedTarget) && !opts.force) {
-        skipped.push(`${a.skill}: claude symlink changed after preflight; not removing`);
+      if (a.expectedTarget && !stillExpectedSymlink(mirrorPath, a.expectedTarget) && !opts.force) {
+        skipped.push(`${a.skill}: ${a.mirror} symlink changed after preflight; not removing`);
         return;
       }
-      rmIfExists(claudePath);
-      done.push(`removed ~/.claude/skills/${a.skill}`);
+      rmIfExists(mirrorPath);
+      done.push(`removed ${mirrorLabel(a.mirror)}/${a.skill}`);
     }),
     Match.discriminator("type")("remove-agents", (a) => {
       const agentsPath = join(agentsSkills, a.skill);
@@ -146,7 +155,7 @@ function applySync(agentsSkills: string, claudeSkills: string, plan: Plan, opts:
       const agentsPath = join(agentsSkills, a.skill);
       if (!canReplace(agentsPath, a.expectedTarget ?? a.target)) {
         skipped.push(`${a.skill}: agents path changed after preflight; not replacing`);
-        hideOwnedClaudeLink(a.skill);
+        hideOwnedMirrorLinks(a.skill);
         return;
       }
       rmIfExists(agentsPath);
@@ -161,7 +170,7 @@ function applySync(agentsSkills: string, claudeSkills: string, plan: Plan, opts:
       }
       if (!canReplace(agentsPath, a.from)) {
         skipped.push(`${a.skill}: agents path changed after preflight; not replacing`);
-        hideOwnedClaudeLink(a.skill);
+        hideOwnedMirrorLinks(a.skill);
         return;
       }
       rmIfExists(agentsPath);
@@ -169,25 +178,30 @@ function applySync(agentsSkills: string, claudeSkills: string, plan: Plan, opts:
       forgetInvocation(agentsPath);
       done.push(`restored ~/.agents/skills/${a.skill} from repo`);
     }),
-    Match.discriminator("type")("ensure-claude-symlink", (a) => {
+    Match.discriminator("type")("ensure-mirror-symlink", (a) => {
+      const dir = mirrorDir(a.mirror);
+      if (dir === undefined) {
+        skipped.push(`${a.skill}: ${a.mirror} mirror is not active on this machine`);
+        return;
+      }
       // Skip if canonical entry was skipped (avoid creating broken links).
       if (skipped.some((message) => message.startsWith(`${a.skill}:`))) {
-        skipped.push(`${a.skill}: skipped claude symlink after canonical replacement was refused`);
+        skipped.push(`${a.skill}: skipped ${a.mirror} symlink after canonical replacement was refused`);
         return;
       }
       if (!existsSync(join(agentsSkills, a.skill))) {
-        skipped.push(`${a.skill}: skipped claude symlink (no canonical entry)`);
+        skipped.push(`${a.skill}: skipped ${a.mirror} symlink (no canonical entry)`);
         return;
       }
-      const claudePath = join(claudeSkills, a.skill);
-      const target = resolve(claudeSkills, claudeRelTarget(a.skill));
-      if (!canReplace(claudePath, target)) {
-        skipped.push(`${a.skill}: claude path changed after preflight; not replacing`);
+      const mirrorPath = join(dir, a.skill);
+      const relTarget = mirrorRelTarget(a.mirror, a.skill);
+      if (!canReplace(mirrorPath, resolve(dir, relTarget))) {
+        skipped.push(`${a.skill}: ${a.mirror} path changed after preflight; not replacing`);
         return;
       }
-      rmIfExists(claudePath);
-      symlinkSync(claudeRelTarget(a.skill), claudePath);
-      done.push(`linked ~/.claude/skills/${a.skill}`);
+      rmIfExists(mirrorPath);
+      symlinkSync(relTarget, mirrorPath);
+      done.push(`linked ${mirrorLabel(a.mirror)}/${a.skill}`);
     }),
     Match.exhaustive,
   );
@@ -199,7 +213,7 @@ function applySync(agentsSkills: string, claudeSkills: string, plan: Plan, opts:
 /** Execute a plan against the live global dirs. */
 export const apply = Effect.fn("Reconcile.apply")(function* (plan: Plan, opts: { force?: boolean } = {}) {
   const paths = yield* Paths;
-  return yield* Effect.sync(() => applySync(paths.agentsSkills, paths.claudeSkills, plan, opts));
+  return yield* Effect.sync(() => applySync(paths.agentsSkills, paths.skillMirrors, plan, opts));
 });
 
 /** Observe the live dirs and plan a sync without applying it. */
@@ -207,7 +221,7 @@ export const observeAndPlan = Effect.fn("Reconcile.observeAndPlan")(function* (m
   const paths = yield* Paths;
   const host = yield* HostRepo;
   const obs = yield* observe();
-  return planInstallation(manifest, state, obs, host.repo, paths.agentsSkills, paths.claudeSkills, opts);
+  return planInstallation(manifest, state, obs, host.repo, paths.agentsSkills, paths.skillMirrors, opts);
 });
 
 /** Present Slinky-generated local symlinks to the existing placement planner as owned. */
@@ -217,7 +231,7 @@ export function planInstallation(
   observed: Observation,
   repo: string,
   agentsSkills: string,
-  claudeSkills: string,
+  mirrors: ReadonlyArray<SkillMirror>,
   opts: { force?: boolean } = {},
 ): Plan {
   const obs: Observation = { ...observed, agents: { ...observed.agents } };
@@ -233,7 +247,7 @@ export function planInstallation(
       obs.agents[name] = { ...entry, resolved: resolve(repo, meta.path) };
     }
   }
-  const plan = planSync(manifest, state, obs, { repo, claudeSkills, ...opts });
+  const plan = planSync(manifest, state, obs, { repo, mirrors, ...opts });
   plan.actions = plan.actions.map((a) => {
     const actual = observed.agents[a.skill];
     if (

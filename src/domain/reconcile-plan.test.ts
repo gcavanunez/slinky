@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Schema } from "effect";
 import { Manifest, State, stateVersion, version, withManifestSkill } from "./model.ts";
 import type { Observation } from "./reconcile-plan.ts";
-import { claudeRelTarget, planSync } from "./reconcile-plan.ts";
+import { claudeRelTarget, describeAction, mirrorRelTarget, planSync } from "./reconcile-plan.ts";
 
 const CLAUDE_SKILLS = "/home/user/.claude/skills";
 
@@ -56,8 +56,8 @@ describe("planSync", () => {
     expect(plan.actions).toEqual([
       { type: "ensure-agents-symlink", skill: "mine", target: `${REPO}/skills/mine` },
       { type: "restore-agents-dir", skill: "theirs", from: `${REPO}/vendor/acme/theirs` },
-      { type: "ensure-claude-symlink", skill: "mine" },
-      { type: "ensure-claude-symlink", skill: "theirs" },
+      { type: "ensure-mirror-symlink", mirror: "claude", skill: "mine" },
+      { type: "ensure-mirror-symlink", mirror: "claude", skill: "theirs" },
     ]);
   });
 
@@ -90,8 +90,8 @@ describe("planSync", () => {
     };
     const plan = planSync(manifest(), state({ mine: false, theirs: false }), obs, { repo: REPO, claudeSkills: CLAUDE_SKILLS });
     expect(plan.actions).toEqual([
-      { type: "remove-claude", skill: "mine", expectedTarget: claudeTarget("mine") },
-      { type: "remove-claude", skill: "theirs", expectedTarget: claudeTarget("theirs") },
+      { type: "remove-mirror", mirror: "claude", skill: "mine", expectedTarget: claudeTarget("mine") },
+      { type: "remove-mirror", mirror: "claude", skill: "theirs", expectedTarget: claudeTarget("theirs") },
       { type: "remove-agents", skill: "mine", expectedTarget: `${REPO}/skills/mine` },
       { type: "remove-agents", skill: "theirs", verifyHash: THEIRS_HASH },
     ]);
@@ -154,6 +154,35 @@ describe("planSync", () => {
     });
   });
 
+  test("the antigravity mirror is kept in step alongside claude", () => {
+    const GEMINI_SKILLS = "/home/user/.gemini/config/skills";
+    const mirrors = [
+      { id: "claude", dir: CLAUDE_SKILLS },
+      { id: "gemini", dir: GEMINI_SKILLS },
+    ] as const;
+    const geminiTarget = (name: string) => resolve(GEMINI_SKILLS, mirrorRelTarget("gemini", name));
+    expect(geminiTarget("mine")).toBe("/home/user/.agents/skills/mine");
+
+    const fresh = planSync(manifest(), state({ mine: true, theirs: false }), empty, { repo: REPO, mirrors });
+    expect(fresh.actions.filter((action) => action.type === "ensure-mirror-symlink")).toEqual([
+      { type: "ensure-mirror-symlink", mirror: "claude", skill: "mine" },
+      { type: "ensure-mirror-symlink", mirror: "gemini", skill: "mine" },
+    ]);
+    expect(fresh.actions.map(describeAction)).toContain("ensure-gemini-symlink mine");
+
+    const linked: Observation = {
+      agents: { mine: { kind: "symlink", resolved: `${REPO}/skills/mine` } },
+      claude: { mine: { kind: "symlink", resolved: claudeTarget("mine") } },
+      gemini: { mine: { kind: "symlink", resolved: geminiTarget("mine") }, theirs: { kind: "dir" } },
+    };
+    const steady = planSync(manifest(), state({ mine: true, theirs: false }), linked, { repo: REPO, mirrors });
+    expect(steady.actions).toEqual([]);
+    expect(steady.warnings).toEqual(["theirs: real dir in ~/.gemini/config/skills; not removing without --force"]);
+
+    const disabled = planSync(manifest(), state({ mine: false, theirs: false }), linked, { repo: REPO, mirrors });
+    expect(disabled.actions).toContainEqual({ type: "remove-mirror", mirror: "gemini", skill: "mine", expectedTarget: geminiTarget("mine") });
+  });
+
   test("foreign entries produce warnings only", () => {
     const obs: Observation = { agents: { stranger: { kind: "dir" } }, claude: {} };
     const plan = planSync(manifest(), state({ mine: false, theirs: false }), obs, { repo: REPO, claudeSkills: CLAUDE_SKILLS });
@@ -167,7 +196,7 @@ describe("planSync", () => {
       claude: { mine: { kind: "broken-symlink", resolved: claudeTarget("mine") } },
     };
     const plan = planSync(manifest(), state({ mine: true, theirs: false }), obs, { repo: REPO, claudeSkills: CLAUDE_SKILLS });
-    expect(plan.actions).toContainEqual({ type: "ensure-claude-symlink", skill: "mine" });
+    expect(plan.actions).toContainEqual({ type: "ensure-mirror-symlink", mirror: "claude", skill: "mine" });
   });
 
   test("claude symlink pointing elsewhere requires force to replace", () => {
@@ -176,11 +205,11 @@ describe("planSync", () => {
       claude: { mine: { kind: "symlink", resolved: "/elsewhere/mine" } },
     };
     const plan = planSync(manifest(), state({ mine: true, theirs: false }), obs, { repo: REPO, claudeSkills: CLAUDE_SKILLS });
-    expect(plan.actions).not.toContainEqual({ type: "ensure-claude-symlink", skill: "mine" });
+    expect(plan.actions).not.toContainEqual({ type: "ensure-mirror-symlink", mirror: "claude", skill: "mine" });
     expect(plan.warnings.some((warning) => warning.includes("use --force to replace"))).toBe(true);
 
     const forced = planSync(manifest(), state({ mine: true, theirs: false }), obs, { repo: REPO, claudeSkills: CLAUDE_SKILLS, force: true });
-    expect(forced.actions).toContainEqual({ type: "ensure-claude-symlink", skill: "mine" });
+    expect(forced.actions).toContainEqual({ type: "ensure-mirror-symlink", mirror: "claude", skill: "mine" });
   });
 
   test("disabling does not remove wrong-target symlinks without force", () => {
@@ -193,14 +222,14 @@ describe("planSync", () => {
     expect(plan.warnings).toHaveLength(2);
 
     const forced = planSync(manifest(), state({ mine: false, theirs: false }), obs, { repo: REPO, claudeSkills: CLAUDE_SKILLS, force: true });
-    expect(forced.actions).toContainEqual({ type: "remove-claude", skill: "mine" });
+    expect(forced.actions).toContainEqual({ type: "remove-mirror", mirror: "claude", skill: "mine" });
     expect(forced.actions).toContainEqual({ type: "remove-agents", skill: "mine" });
   });
 
   test("disabling does not remove an unowned real claude directory without force", () => {
     const obs: Observation = { agents: {}, claude: { mine: { kind: "dir" } } };
     const plan = planSync(manifest(), state({ mine: false, theirs: false }), obs, { repo: REPO, claudeSkills: CLAUDE_SKILLS });
-    expect(plan.actions).not.toContainEqual({ type: "remove-claude", skill: "mine" });
+    expect(plan.actions).not.toContainEqual({ type: "remove-mirror", mirror: "claude", skill: "mine" });
     expect(plan.warnings.some((warning) => warning.includes("not removing without --force"))).toBe(true);
 
     const forced = planSync(manifest(), state({ mine: false, theirs: false }), obs, {
@@ -208,7 +237,7 @@ describe("planSync", () => {
       claudeSkills: CLAUDE_SKILLS,
       force: true,
     });
-    expect(forced.actions).toContainEqual({ type: "remove-claude", skill: "mine" });
+    expect(forced.actions).toContainEqual({ type: "remove-mirror", mirror: "claude", skill: "mine" });
   });
 
   test("disabling does not remove a real directory in place of a local symlink without force", () => {

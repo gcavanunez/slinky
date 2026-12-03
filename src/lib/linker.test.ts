@@ -19,6 +19,7 @@ const pathsLayer = (home: string) =>
       slinkyConfig: join(home, ".config", "slinky", "config.json"),
       agentsSkills: join(home, ".agents", "skills"),
       claudeSkills: join(home, ".claude", "skills"),
+      skillMirrors: [{ id: "claude", dir: join(home, ".claude", "skills") }],
       opencodeSkills: join(home, ".opencode", "skills"),
       skillLock: join(home, ".agents", ".skill-lock.json"),
       resolution: RepoResolution.Found({ repo: REPO }),

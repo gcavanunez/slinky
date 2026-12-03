@@ -22,6 +22,7 @@ The long-form reference. The [README](../README.md) covers install and everyday 
 - **Vendor skills** live under `vendor/` as committed baselines and are copied into the global store so `npx skills` can update them.
 - **Profiles** are shared enabled sets committed in the manifest. A machine that follows one picks up its edits on sync.
 - **Machine state** records disabled skills or the followed profile (plus this machine's own changes to it), and project links, in `.local/state.json`.
+- **Mirrors** are other agents' global skill directories, kept in step with the canonical store through relative symlinks: `~/.claude/skills/<name>` (Claude Code) always, and `~/.gemini/config/skills/<name>` (Antigravity) when `~/.gemini` exists on the machine. A real directory already sitting at a mirror path is reported and left alone unless you pass `--force`.
 - **Project links** copy or symlink a catalog skill into another repository.
 
 The application and catalog stay separate: Slinky owns the tooling, while the host repository owns `skills/`, `vendor/`, `commands/`, and `skills.manifest.json`.

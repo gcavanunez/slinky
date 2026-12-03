@@ -13,7 +13,9 @@ export const backupDirFor = (home: string) => join(home, ".local", "state", "my-
  */
 export const backupGlobalDirs = Effect.fn("Bootstrap.backupGlobalDirs")(function* () {
   const paths = yield* Paths;
-  const targets = [paths.agentsSkills, paths.claudeSkills, paths.opencodeSkills].filter((path) => existsSync(path)).map((path) => relative(paths.home, path));
+  const targets = [paths.agentsSkills, ...paths.skillMirrors.map((mirror) => mirror.dir), paths.opencodeSkills]
+    .filter((path) => existsSync(path))
+    .map((path) => relative(paths.home, path));
   const lockRelative = relative(paths.home, paths.skillLock);
   const lockInHome = lockRelative !== ".." && !lockRelative.startsWith(`..${sep}`);
   if (existsSync(paths.skillLock) && lockInHome) targets.push(lockRelative);
