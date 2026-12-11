@@ -77,6 +77,14 @@ const VendorUpstream = Schema.Union([
     kind: Schema.Literal("unknown"),
     note: Schema.NullOr(Schema.NonEmptyString),
   }),
+  /** Downloaded straight from a URL (a site, not a repository). Slinky itself checks and fetches updates. */
+  Schema.Struct({
+    kind: Schema.Literal("url"),
+    /** The SKILL.md address; the other files resolve relative to it. */
+    url: HttpUrl,
+    /** Files that sit beside SKILL.md upstream, as of the last vendoring. */
+    files: Schema.Array(PortableRelativePath),
+  }),
 ]);
 
 /** Where a local skill was copied from when it was forked off a vendor baseline. */
@@ -108,6 +116,11 @@ const VendorSkill = Schema.Struct({
 
 export const Skill = Schema.Union([LocalSkill, VendorSkill]);
 export type Skill = typeof Skill.Type;
+
+/** Vendor skills whose provenance lives in skills.sh's lock (`npx skills` updates them). */
+export function usesSkillsSh(skill: Skill | undefined): boolean {
+  return skill?.origin === "vendor" && (skill.upstream.kind === "github" || skill.upstream.kind === "well-known");
+}
 
 /** Skill ID to automatic invocation: `false` is manual-only, `true` explicitly allows it. */
 const InvocationSettings = Schema.Record(SkillName, Schema.Boolean);

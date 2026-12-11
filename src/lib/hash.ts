@@ -45,12 +45,17 @@ export function findSymlinks(root: string, prefix = ""): string[] {
  * string), update(relpath) 0x00 update(bytes) 0x00.
  */
 export function contentHash(root: string, read: (relative: string) => Buffer = (relative) => readFileSync(join(root, relative))): string {
-  const files = walkFiles(root).sort();
+  return hashEntries(walkFiles(root).map((rel) => [rel, read(rel)]));
+}
+
+/** The same hash over files held in memory (relative path to bytes), e.g. a download. */
+export function hashEntries(entries: Iterable<readonly [string, Buffer]>): string {
+  const files = [...entries].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
   const h = createHash("sha256");
-  for (const rel of files) {
+  for (const [rel, bytes] of files) {
     h.update(rel);
     h.update("\0");
-    h.update(read(rel));
+    h.update(bytes);
     h.update("\0");
   }
   return h.digest("hex");

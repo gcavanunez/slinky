@@ -180,6 +180,17 @@ slinky skills add plannotator/effective-html --skill html --skill html-plan
 
 Slinky does not implement skill discovery. It runs `npx skills add` **project-scoped inside the host repo**, so with no `--skill` you get skills.sh's own picker. skills.sh cannot be pointed at `vendor/<owner>/<name>`, its install directory is a fixed constant, so it installs into the repo's `.agents/skills/` staging inbox, and Slinky consolidates from there: vendor by owner, index in the manifest, reconcile, and clear the inbox.
 
+### Skills published at a URL
+
+Some authors publish skills on a website instead of a repository. Point `skills add` at the skill's `SKILL.md`:
+
+```bash
+slinky skills add https://skills.kitlangton.com/skills/effect/SKILL.md   # vendor/kitlangton/effect
+slinky skills add https://example.com/skills/foo/SKILL.md --owner acme  # choose the vendor directory
+```
+
+Slinky downloads it itself rather than through skills.sh, which would fetch only the `SKILL.md`. It also fetches every relative file the `SKILL.md` links to (`[schema](SCHEMA.md)`) that exists beside it, and records the URL and those files as the skill's upstream. The vendor directory defaults to the site's name (`skills.kitlangton.com` becomes `kitlangton`). `slinky update --check` downloads the files and compares them with the baseline. `slinky update` fetches them into the live copy for the usual review, picking up files the `SKILL.md` newly links to and dropping ones that are gone upstream.
+
 ### The staging inbox
 
 `<repo>/.agents/skills/` is a handoff point, never a place to edit. Re-running `npx skills add` overwrites it without warning.
@@ -341,6 +352,7 @@ slinky config theme [<id>|none]       # e.g. nord, catppuccin-latte; t in the TU
 slinky update --check
 slinky update [skill...] [--yes] [--hunk|--delta|--pager <hunk|delta>|--no-pager]
 slinky skills add <source> [--skill <name>...]
+slinky skills add <url-to-SKILL.md> [--owner <dir>]   # a skill published on a website
 slinky diff [skill...] [--patch|--hunk|--delta|--pager <hunk|delta>|--no-pager]
 slinky vendor <skill...>
 slinky restore <skill...>

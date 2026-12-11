@@ -17,7 +17,17 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
 import { Cause, Effect, Exit, Schema } from "effect";
-import { alignStateForTransition, alignStateWithManifest, errorDetail, ExternalToolError, isMissingFile, Manifest, OperationFailed, withSkillEnabled } from "../domain/model.ts";
+import {
+  alignStateForTransition,
+  alignStateWithManifest,
+  errorDetail,
+  ExternalToolError,
+  isMissingFile,
+  Manifest,
+  OperationFailed,
+  usesSkillsSh,
+  withSkillEnabled,
+} from "../domain/model.ts";
 import type { State } from "../domain/model.ts";
 import { actionVerb, describeAction, mirrorLabel } from "../domain/reconcile-plan.ts";
 import type { Plan } from "../domain/reconcile-plan.ts";
@@ -210,7 +220,7 @@ const seedVerifiedGlobalProvenance = Effect.fn("Convergence.seedVerifiedGlobalPr
       Object.entries(manifest.skills)
         .filter(([name, skill]) => {
           // Unknown-origin vendors have no update provenance to seed.
-          if (skill.origin !== "vendor" || skill.upstream.kind === "unknown") return false;
+          if (!usesSkillsSh(skill)) return false;
           const live = join(paths.agentsSkills, name);
           if (!existsSync(live)) return false;
           const stat = lstatSync(live);

@@ -7,7 +7,9 @@ import type { Manifest, State } from "../domain/model.ts";
 import { inspectCatalogEntry } from "../domain/catalog-inspection.ts";
 import type { LiveEntry } from "../domain/catalog-inspection.ts";
 import { runGit } from "./git.ts";
-import { installedContentHash, prepareInvocationUpdate, decorateInstalled } from "./invocation.ts";
+import { installedContentHash, prepareInvocationUpdate, decorateInstalled, forgetInvocation } from "./invocation.ts";
+import { hashEntries } from "./hash.ts";
+import { fetchUrlSkill, writeSkillFiles } from "./url-source.ts";
 import { ManifestStore } from "./manifest.ts";
 import { invocationPreference } from "../domain/model.ts";
 import { HostRepo, Paths } from "./paths.ts";
@@ -171,9 +173,59 @@ export const checkUpstream = Effect.fn("Update.checkUpstream")(function* (manife
     { concurrency: 4, discard: true },
   );
 
+  // Skills downloaded from a URL: fetch the files and compare them with the baseline.
+  yield* Effect.forEach(
+    Object.entries(manifest.skills),
+    ([name, meta]) => {
+      if (meta.origin !== "vendor" || meta.upstream.kind !== "url") return Effect.void;
+      const host = new URL(meta.upstream.url).host;
+      return fetchUrlSkill(meta.upstream.url, meta.upstream.files).pipe(
+        Effect.map((fetched): UpstreamStatus => {
+          if (fetched.kind === "gone") return { name, state: "gone", detail: `${host} (HTTP ${fetched.status})` };
+          return hashEntries(fetched.files) === meta.contentHash ? { name, state: "current" } : { name, state: "update", detail: host };
+        }),
+        Effect.catch((error) => Effect.succeed<UpstreamStatus>({ name, state: "unchecked", detail: error.message })),
+        Effect.tap((status) => Effect.sync(() => checked.set(name, status))),
+      );
+    },
+    { concurrency: 4, discard: true },
+  );
+
   return Object.entries(manifest.skills)
     .filter(([, meta]) => meta.origin === "vendor")
     .map(([name]): UpstreamStatus => checked.get(name) ?? { name, state: "unchecked", detail: "no persisted upstream tree" });
+});
+
+/**
+ * Fetch URL-sourced skills into their live copies, the way `npx skills update`
+ * refreshes the others, so the same review, accept, and reconcile steps apply.
+ * Returns the skills whose upstream is gone (their live copies are left alone).
+ */
+export const runUrlUpdate = Effect.fn("Update.runUrlUpdate")(function* (manifest: Manifest, names: ReadonlyArray<string>) {
+  const paths = yield* Paths;
+  const { repo } = yield* HostRepo;
+  const store = yield* ManifestStore;
+  const state = yield* store.loadState(manifest);
+  const gone: string[] = [];
+  for (const name of names) {
+    const meta = getSkill(manifest, name);
+    if (!meta || meta.origin !== "vendor" || meta.upstream.kind !== "url") continue;
+    const fetched = yield* fetchUrlSkill(meta.upstream.url, meta.upstream.files);
+    if (fetched.kind === "gone") {
+      gone.push(name);
+      continue;
+    }
+    const live = join(paths.agentsSkills, name);
+    const entry = observeEntry(live).kind;
+    if (entry !== "dir" && entry !== "missing") continue;
+    yield* Effect.sync(() => {
+      prepareInvocationUpdate(live);
+      writeSkillFiles(live, fetched.files);
+      forgetInvocation(live);
+      decorateInstalled(live, join(repo, meta.path), invocationPreference(manifest, state, name));
+    });
+  }
+  return gone;
 });
 
 /** Run skills.sh against the global store (writes live copies + lock file). */

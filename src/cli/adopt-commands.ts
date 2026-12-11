@@ -9,6 +9,8 @@ import { errorDetail } from "../domain/model.ts";
 import { contentHash } from "../lib/hash.ts";
 import { HostRepo } from "../lib/paths.ts";
 import { runSkillsAdd } from "../lib/update.ts";
+import { addSkillFromUrl } from "../lib/skills-add.ts";
+import { isSkillUrl } from "../lib/url-source.ts";
 import { c, pad, renderAdoptions } from "./render.ts";
 import { bail, forceFlag, loadHostState, runSyncCmd, withRepo, switchFlag } from "./shared.ts";
 
@@ -82,10 +84,22 @@ const skillsAddCommand = Command.make(
   {
     source: Argument.string("source"),
     skill: Flag.string("skill").pipe(Flag.atLeast(0), Flag.withDescription("Skill to install; repeat for several, omit to pick from skills.sh")),
+    owner: Flag.string("owner").pipe(Flag.optional, Flag.withDescription("Vendor owner directory for a SKILL.md URL (default: the site's name)")),
   },
-  ({ source, skill }) =>
+  ({ source, skill, owner }) =>
     withRepo(
       Effect.gen(function* () {
+        // A SKILL.md URL is a skill published on a website: Slinky downloads it and its linked files itself.
+        if (isSkillUrl(source)) {
+          if (skill.length > 0) return yield* bail("--skill does not apply to a SKILL.md URL; the URL names one skill");
+          const added = yield* addSkillFromUrl(source, Option.isSome(owner) ? { owner: owner.value } : {});
+          console.log(`vendored ${c.bold(added.name)} -> ${added.path}`);
+          for (const message of added.messages) console.log(`  ${message}`);
+          for (const warning of added.warnings) console.log(c.yellow(`warn: ${warning}`));
+          console.log(c.dim("review with `git status` and commit to lock the new baseline"));
+          return;
+        }
+        if (Option.isSome(owner)) return yield* bail("--owner applies only to a SKILL.md URL; skills.sh sources use their repository owner");
         const { repo } = yield* HostRepo;
         const { store, manifest: initial, state: initialState } = yield* loadHostState;
         const foreignBefore = yield* findForeign(initial);
@@ -129,7 +143,7 @@ const skillsAddCommand = Command.make(
         console.log(c.dim("review with `git status` and commit to lock the new baseline"));
       }),
     ),
-).pipe(Command.withDescription("Install with skills.sh into the repo, then vendor, index, and sync"));
+).pipe(Command.withDescription("Install with skills.sh into the repo (or download a SKILL.md URL), then vendor, index, and sync"));
 
 export const skillsCommand = Command.make("skills").pipe(Command.withDescription("skills.sh integration"), Command.withSubcommands([skillsAddCommand]));
 

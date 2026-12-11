@@ -121,6 +121,8 @@ Slinky never implements skill discovery. It runs `npx skills add` project-scoped
 
 Never edit anything under `.agents/skills/`. It is a handoff point, and re-running `npx skills add` overwrites it silently.
 
+A skill published on a website rather than in a repository is added by its `SKILL.md` URL: `slinky skills add https://site/skills/<name>/SKILL.md [--owner <dir>]`. Slinky downloads it and the files it links to, and `update` checks and fetches that URL.
+
 You can also fill the inbox yourself and consolidate later:
 
 ```bash

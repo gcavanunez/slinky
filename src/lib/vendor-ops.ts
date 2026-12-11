@@ -1,10 +1,11 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Effect, Schema } from "effect";
-import { errorDetail, formatUtc, getSkill, isMissingFile, nowUtc, OperationFailed, Skill, withManifestSkill } from "../domain/model.ts";
+import { errorDetail, formatUtc, getSkill, isMissingFile, nowUtc, OperationFailed, Skill, usesSkillsSh, withManifestSkill } from "../domain/model.ts";
 import type { Manifest, SkillLockDecodeError } from "../domain/model.ts";
 import { classifyPlacement } from "../domain/catalog-inspection.ts";
-import { contentHash } from "./hash.ts";
+import { contentHash, walkFiles } from "./hash.ts";
+import { companionFiles } from "./url-source.ts";
 import { decorateInstalled, forgetInvocation, installedContentHash, withUndecoratedCopy } from "./invocation.ts";
 import { ManifestStore } from "./manifest.ts";
 import { invocationPreference } from "../domain/model.ts";
@@ -90,12 +91,15 @@ export const vendorAccept = Effect.fn("Vendor.accept")(function* (manifest: Mani
   rmSync(dest, { recursive: true, force: true });
   withUndecoratedCopy(live, (source) => cpSync(source, dest, { recursive: true }));
 
-  const lock = options.refreshProvenance ? (options.provenance ?? readSkillLockFile(paths.skillLock)) : undefined;
+  const lock = options.refreshProvenance && usesSkillsSh(meta) ? (options.provenance ?? readSkillLockFile(paths.skillLock)) : undefined;
+  // A URL source records the files it shipped, so the next check also fetches any that were added.
+  const upstream =
+    meta.upstream.kind === "url" ? { ...meta.upstream, files: companionFiles(walkFiles(dest)) } : lock?.skills[name] ? upstreamFromLock(lock.skills[name]) : meta.upstream;
   const next = decodeSkill({
     ...meta,
     contentHash: contentHash(dest),
     vendoredAt: formatUtc(nowUtc()),
-    upstream: lock?.skills[name] ? upstreamFromLock(lock.skills[name]) : meta.upstream,
+    upstream,
   });
   const nextManifest = withManifestSkill(manifest, name, next);
   const accepted: VendorAcceptResult = lock?.warning === undefined ? { manifest: nextManifest, changed: true } : { manifest: nextManifest, changed: true, warning: lock.warning };

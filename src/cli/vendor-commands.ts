@@ -4,7 +4,7 @@ import { Effect, Option } from "effect";
 import { Argument, Command, Flag } from "effect/unstable/cli";
 import { classifyPlacement } from "../domain/catalog-inspection.ts";
 import { compareWithUpstream } from "../lib/git.ts";
-import { getSkill } from "../domain/model.ts";
+import { getSkill, usesSkillsSh } from "../domain/model.ts";
 import type { Manifest } from "../domain/model.ts";
 import { acceptVendorDrifts, restoreVendorDrift } from "../lib/catalog-actions.ts";
 import { diffInstalled, isClean } from "../lib/diff.ts";
@@ -15,7 +15,7 @@ import { observeEntry } from "../lib/reconcile.ts";
 import { refreshLocalHashes } from "../lib/rehash.ts";
 import { ensureHostSkillLock, seedGlobalSkillLock } from "../lib/skill-lock.ts";
 import { assertVendorUpdatePlacements, findDriftingVendors, vendorRestore } from "../lib/vendor-ops.ts";
-import { baselineDirty, checkUpstream, detectChanges, runSkillsUpdate } from "../lib/update.ts";
+import { baselineDirty, checkUpstream, detectChanges, runSkillsUpdate, runUrlUpdate } from "../lib/update.ts";
 import { c, pad } from "./render.ts";
 import {
   bail,
@@ -235,15 +235,21 @@ export const updateCommand = Command.make(
           return;
         }
 
-        const vendorNames = Object.entries(manifest.skills)
-          .filter(([, meta]) => meta.origin === "vendor")
-          .map(([name]) => name);
+        // Updatable: skills.sh-managed vendors, plus vendors downloaded from a URL (fetched by Slinky).
+        const updatable = (name: string) => {
+          const meta = getSkill(manifest, name);
+          return usesSkillsSh(meta) || (meta?.origin === "vendor" && meta.upstream.kind === "url");
+        };
+        const vendorNames = Object.keys(manifest.skills).filter(updatable);
         const selectedNames = input.names.length > 0 ? input.names : vendorNames;
         for (const name of selectedNames) {
           const meta = getSkill(manifest, name);
           if (!meta) return yield* bail(`unknown skill: ${name}`);
           if (meta.origin !== "vendor") return yield* bail(`${name} is a local skill; it cannot be updated through skills.sh`);
+          if (!updatable(name)) return yield* bail(`${name} has no recorded upstream to update from`);
         }
+        const skillsShNames = selectedNames.filter((name) => usesSkillsSh(getSkill(manifest, name)));
+        const urlNames = selectedNames.filter((name) => !skillsShNames.includes(name));
         if (selectedNames.length === 0) {
           console.log(c.dim("no vendor skills to update"));
           return;
@@ -261,16 +267,25 @@ export const updateCommand = Command.make(
           return yield* bail("catalog baseline has uncommitted changes; commit or stash first (--force to override)");
         }
 
-        // 2. fetch via skills.sh (updates live copies + lock; baselines untouched)
+        // 2. fetch into the live copies (skills.sh, or Slinky for URL sources); baselines untouched
         yield* assertVendorUpdatePlacements(manifest, selectedNames, input.force);
-        console.log(c.bold("running npx skills update…\n"));
-        yield* runSkillsUpdate(manifest, selectedNames);
+        if (skillsShNames.length > 0) {
+          console.log(c.bold("running npx skills update…\n"));
+          yield* runSkillsUpdate(manifest, skillsShNames);
+        }
+        if (urlNames.length > 0) {
+          console.log(c.bold(`fetching ${urlNames.length} skill(s) from their URLs…`));
+          const gone = yield* runUrlUpdate(manifest, urlNames);
+          if (gone.length > 0) console.log(c.yellow(`gone upstream (kept: vendored): ${gone.join(", ")}`));
+        }
 
         // 3. detect what actually changed vs our baselines
         const outcome = yield* detectChanges(manifest, state, selectedNames);
         if (outcome.unowned.length > 0) console.log(c.yellow(`\nunowned live placements left untouched: ${outcome.unowned.join(", ")}`));
         if (outcome.changed.length === 0 && outcome.missing.length === 0) {
           if (outcome.unowned.length === 0) console.log(c.green("\nno changes: all live copies still match the vendored baselines"));
+          // The fetch installs every selected skill, including ones that are off here.
+          yield* runSyncCmd(manifest, state, {});
           return;
         }
 
@@ -342,7 +357,7 @@ export const updateCommand = Command.make(
         }
         yield* seedGlobalSkillLock(
           manifest,
-          selectedNames.filter((name) => !outcome.unowned.includes(name)),
+          skillsShNames.filter((name) => !outcome.unowned.includes(name)),
         );
 
         // 5. reconcile: skills.sh installs every named skill globally, so disabled skills

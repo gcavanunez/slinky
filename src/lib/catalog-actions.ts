@@ -12,6 +12,7 @@ import {
   getSkill,
   hostInvocationPreference,
   profileNamePattern,
+  usesSkillsSh,
   promoteProfileOverrides,
   renameProfile,
   withAutoinvoke,
@@ -280,7 +281,8 @@ export const acceptVendorDrifts = Effect.fn("Catalog.acceptVendorDrifts")(functi
         accepted.push(result.warning ? { name, changed: result.changed, warning: result.warning } : { name, changed: result.changed });
       }
       if (options.absorbProvenance && uniqueNames.length > 0) {
-        const changedNames = accepted.filter((result) => result.changed).map((result) => result.name);
+        // Only skills.sh-managed skills carry lock provenance; URL sources are tracked in the manifest.
+        const changedNames = accepted.filter((result) => result.changed && usesSkillsSh(getSkill(manifest, result.name))).map((result) => result.name);
         lockTouched = true;
         yield* absorbGlobalSkillLockEntries(manifest, changedNames, provenance);
       }

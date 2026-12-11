@@ -75,6 +75,7 @@ Vendor `upstream` values are discriminated by `kind`:
 - `github` stores a repository, a nullable `url`, and either tree tracking or an explicit untracked state.
 - `well-known` stores the source identifier and a nullable `url`.
 - `unknown` stores a nullable explanatory `note`.
+- `url` stores the `SKILL.md` `url` and `files`, the paths of the other files beside it (sorted, relative), as of the last vendoring. These skills are downloaded by Slinky, not skills.sh, so they have no `.skill-lock.json` entry. A manifest containing a `url` upstream does not load on Slinky releases that predate it.
 
 ## Vendor Lock
 

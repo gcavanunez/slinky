@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Effect, Schema } from "effect";
-import { errorDetail, formatUtc, HttpUrl, isMissingFile, OperationFailed, PortableRelativePath, SkillLockDecodeError, UpstreamTreeHash } from "../domain/model.ts";
+import { errorDetail, formatUtc, HttpUrl, isMissingFile, OperationFailed, PortableRelativePath, SkillLockDecodeError, UpstreamTreeHash, usesSkillsSh } from "../domain/model.ts";
 import type { Manifest, Skill } from "../domain/model.ts";
 import { HostRepo, Paths } from "./paths.ts";
 
@@ -145,7 +145,7 @@ export function upstreamFromLock(lock: LockMeta | undefined): VendorSkill["upstr
 function sourceMatches(entry: SkillLockEntry, skill: VendorSkill): boolean {
   try {
     const meta = decodeLockMeta(entry);
-    if (skill.upstream.kind === "unknown") return false;
+    if (skill.upstream.kind === "unknown" || skill.upstream.kind === "url") return false;
     if (skill.upstream.kind === "well-known") {
       return meta.sourceType === "well-known" && meta.source === skill.upstream.source && (skill.upstream.url === null || meta.sourceUrl === skill.upstream.url);
     }
@@ -169,7 +169,7 @@ function exactlyMatches(entry: SkillLockEntry, skill: VendorSkill): boolean {
 
 function entryFromSkill(skill: VendorSkill, globalEntry: SkillLockEntry | undefined): SkillLockEntry | undefined {
   const upstream = skill.upstream;
-  if (upstream.kind === "unknown") return undefined;
+  if (upstream.kind === "unknown" || upstream.kind === "url") return undefined;
   if (globalEntry && sourceMatches(globalEntry, skill) && (upstream.kind === "well-known" || (upstream.kind === "github" && upstream.tracking.kind === "untracked"))) {
     return canonicalLockEntry(decodeLockMeta(globalEntry), globalEntry, skill.vendoredAt === null ? undefined : formatUtc(skill.vendoredAt));
   }
@@ -270,7 +270,7 @@ export const previewHostSkillLock = Effect.fn("SkillLock.previewHost")(function*
   const next: Record<string, SkillLockEntry> = {};
 
   for (const [name, skill] of Object.entries(manifest.skills)) {
-    if (skill.origin !== "vendor" || skill.upstream.kind === "unknown") continue;
+    if (skill.origin !== "vendor" || !usesSkillsSh(skill)) continue;
     const existing = host.entries[name];
     if (existing) {
       if (!exactlyMatches(existing, skill)) {
@@ -307,7 +307,7 @@ export const validateHostSkillLock = Effect.fn("SkillLock.validateHost")(functio
 export function validateSkillLock(manifest: Manifest, host: SkillLockSnapshot): string[] {
   const issues: string[] = [];
   for (const [name, skill] of Object.entries(manifest.skills)) {
-    if (skill.origin !== "vendor" || skill.upstream.kind === "unknown") continue;
+    if (skill.origin !== "vendor" || !usesSkillsSh(skill)) continue;
     const entry = host.entries[name];
     if (!entry) issues.push(`${name}: missing from .skill-lock.json`);
     else if (!exactlyMatches(entry, skill)) issues.push(`${name}: .skill-lock.json conflicts with manifest provenance`);

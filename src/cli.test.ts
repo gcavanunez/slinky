@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Schema } from "effect";
 import packageJson from "../package.json" with { type: "json" };
 import { Manifest } from "./domain/model.ts";
+import { stripAnsi } from "./cli/render.ts";
 import { contentHash } from "./lib/hash.ts";
 import { installationPaths } from "./lib/invocation.ts";
 
@@ -1752,6 +1753,59 @@ printf '%s\\n' '# beta upstream' > "$HOME/.agents/skills/beta/SKILL.md"
     expect(runCli(f.host, f.home, ["autoinvoke", "alpha", "inherit"]).exitCode).toBe(0);
     expect(readFileSync(liveFile, "utf8")).toBe(upstream);
   });
+
+  test("a SKILL.md URL is vendored with its linked files and updated from that URL", async () => {
+    const f = fixture();
+    initializeGitFixture(f.host, f.home);
+    const site = new Map<string, string>([
+      ["/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: Alpha.\n---\n\nSee [the reference](REF.md). Your project's [guide](AGENTS.md) is yours.\n"],
+      ["/skills/alpha/REF.md", "# reference v1\n"],
+    ]);
+    const server = Bun.serve({
+      port: 0,
+      fetch: (request) => (site.has(new URL(request.url).pathname) ? new Response(site.get(new URL(request.url).pathname)) : new Response("missing", { status: 404 })),
+    });
+    const url = `http://127.0.0.1:${server.port}/skills/alpha/SKILL.md`;
+    // The site runs in this process, so the CLI must not block it.
+    const cli = async (args: ReadonlyArray<string>) => {
+      const child = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), ...args], {
+        env: { ...process.env, HOME: f.home, SLINKY_REPO: f.host },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      if (code !== 0) throw new Error(`slinky ${args.join(" ")} exited ${code}\n${stderr}\n${stdout}`);
+      return stdout;
+    };
+    const entry = () => JSON.parse(readFileSync(join(f.host, "skills.manifest.json"), "utf8")).skills.alpha;
+    const vendored = join(f.host, "vendor", "kit", "alpha");
+    try {
+      expect(await cli(["skills", "add", url, "--owner", "kit"])).toContain("-> vendor/kit/alpha");
+      expect(entry().upstream).toEqual({ kind: "url", url, files: ["REF.md"] });
+      expect(readFileSync(join(vendored, "REF.md"), "utf8")).toBe("# reference v1\n");
+      expect(existsSync(join(vendored, "AGENTS.md"))).toBe(false);
+      expect(existsSync(join(f.home, ".agents", "skills", "alpha", "REF.md"))).toBe(true);
+      await cli(["save", "-m", "Vendor alpha"]);
+      expect(await cli(["update", "--check"])).toContain("0 update(s)");
+
+      site.set("/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: Alpha.\n---\n\nSee [what is new](NEW.md).\n");
+      site.set("/skills/alpha/NEW.md", "# new reference\n");
+      site.delete("/skills/alpha/REF.md");
+      expect(stripAnsi(await cli(["update", "--check"]))).toMatch(/alpha\s+update available/);
+
+      await cli(["update", "--yes"]);
+      expect(readFileSync(join(vendored, "NEW.md"), "utf8")).toBe("# new reference\n");
+      expect(existsSync(join(vendored, "REF.md"))).toBe(false);
+      expect(entry().upstream.files).toEqual(["NEW.md"]);
+      await cli(["save", "-m", "Update alpha"]);
+      expect(await cli(["verify"])).toContain("skills verified");
+
+      site.delete("/skills/alpha/SKILL.md");
+      expect(stripAnsi(await cli(["update", "--check"]))).toMatch(/alpha\s+gone upstream/);
+    } finally {
+      server.stop(true);
+    }
+  }, 60_000);
 
   test("update removes disabled skills that skills.sh installed globally", () => {
     const f = fixture();

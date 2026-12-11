@@ -16,7 +16,8 @@ export function DetailModal({ cols, rows, row, catalog }: { cols: number; rows: 
   const links = linksForSkill(catalog.state, row.name);
   const forkedFrom = row.meta.origin === "local" ? row.meta.forkedFrom : undefined;
   const upstream = row.meta.origin === "vendor" ? row.meta.upstream : (forkedFrom?.upstream ?? null);
-  const source = upstream?.kind === "github" ? upstream.repository : upstream?.kind === "well-known" ? upstream.source : null;
+  const source =
+    upstream?.kind === "github" ? upstream.repository : upstream?.kind === "well-known" ? upstream.source : upstream?.kind === "url" ? new URL(upstream.url).host : null;
   const sourceUrl = upstream?.kind === "unknown" ? null : upstream?.url;
   const forkLabel = forkedFrom ? `${forkedFrom.skill}${source ? ` (${source})` : ""} · ${formatUtc(forkedFrom.forkedAt).slice(0, 10)}` : null;
 
