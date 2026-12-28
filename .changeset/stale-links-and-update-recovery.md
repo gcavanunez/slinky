@@ -1,0 +1,5 @@
+---
+"@gcavanunez/slinky": minor
+---
+
+Stale project links and `update` failures. `links --check` adds two states: `project-gone` (the project folder was deleted, such as a removed worktree) and `stale-link` (a symlink pointing at nothing because its skill moved to another catalog folder). `slinky sync` now points stale symlinks at the skill's current folder, `unlink` removes a symlink pointing at nothing without `--force`, and `slinky links --prune [--dry-run]` forgets links to deleted projects and reports exclude lines they may have left. `slinky update` checks upstream first and hands skills.sh only the skills that changed. It hides every other machine lock entry while skills.sh runs, because one entry gone upstream made skills.sh refuse its whole repository. It also reconciles when skills.sh fails, so skills it installed that are off on this machine are removed, and exits non-zero naming the skills that were not updated. `slinky update --fleet` then saves the accepted updates and runs `slinky fleet sync`.

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Cause, Effect, Exit } from "effect";
 import { errorDetail, OperationFailed } from "../domain/model.ts";
-import type { Manifest, SkillLockDecodeError, State } from "../domain/model.ts";
+import type { Manifest, ProjectLink, SkillLockDecodeError, State } from "../domain/model.ts";
 import {
   alignStateWithManifest,
   getActiveProfile,
@@ -19,12 +19,13 @@ import {
   withProfile,
   withProfileAutoinvoke,
   withProfileMembers,
+  withoutProjectLink,
   withSkillEnabled,
 } from "../domain/model.ts";
 import type { InvocationMode } from "../domain/model.ts";
 import { describeAction } from "../domain/reconcile-plan.ts";
 import { ManifestStore } from "./manifest.ts";
-import { applyUnlink, linkSkill, prepareUnlink, unlinkSkill } from "./linker.ts";
+import { applyUnlink, checkLink, leftoverExcludes, linkSkill, prepareUnlink, unlinkSkill } from "./linker.ts";
 import type { LinkOptions } from "./linker.ts";
 import { apply, observeAndPlan } from "./reconcile.ts";
 import { absorbGlobalSkillLockEntries, loadHostSkillLock, readSkillLockFile, restoreHostSkillLock } from "./skill-lock.ts";
@@ -239,6 +240,27 @@ export const unlinkProjectSkill = Effect.fn("Catalog.unlinkProjectSkill")(functi
     Effect.onError(() => store.saveState(state).pipe(Effect.ignore)),
   );
   return { link: result.link, warnings };
+});
+
+export interface PrunedLink {
+  readonly link: ProjectLink;
+  /** Exclude lines the deleted project may have left in a repository above it, for the person to check. */
+  readonly leftover?: { readonly file: string; readonly lines: ReadonlyArray<string> };
+}
+
+/** Forget the links whose project folder no longer exists, such as removed worktrees. Nothing on disk changes. */
+export const pruneProjectLinks = Effect.fn("Catalog.pruneProjectLinks")(function* (options: { readonly dryRun?: boolean } = {}) {
+  const store = yield* ManifestStore;
+  const { repo } = yield* HostRepo;
+  const manifest = yield* store.loadManifest();
+  const state = yield* store.loadState(manifest);
+  const gone = state.projectLinks.filter((link) => checkLink(manifest, link, repo) === "project-gone");
+  const remaining = gone.reduce(withoutProjectLink, state);
+  if (gone.length > 0 && !options.dryRun) yield* store.saveState(remaining);
+  return gone.map((link): PrunedLink => {
+    const leftover = leftoverExcludes(link, remaining);
+    return leftover ? { link, leftover } : { link };
+  });
 });
 
 export interface AcceptVendorOptions {

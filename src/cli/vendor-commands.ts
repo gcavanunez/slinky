@@ -16,7 +16,10 @@ import { refreshLocalHashes } from "../lib/rehash.ts";
 import { ensureHostSkillLock, seedGlobalSkillLock } from "../lib/skill-lock.ts";
 import { assertVendorUpdatePlacements, findDriftingVendors, vendorRestore } from "../lib/vendor-ops.ts";
 import { baselineDirty, checkUpstream, detectChanges, runSkillsUpdate, runUrlUpdate } from "../lib/update.ts";
-import { c, pad } from "./render.ts";
+import type { UpstreamState } from "../lib/update.ts";
+import { saveCatalog } from "../lib/convergence.ts";
+import { syncFleet } from "../lib/fleet.ts";
+import { c, pad, renderConvergenceEvent } from "./render.ts";
 import {
   bail,
   dryRunFlag,
@@ -196,6 +199,7 @@ export const updateCommand = Command.make(
     names: Argument.string("skill").pipe(Argument.variadic()),
     check: switchFlag("check", "Compare installed skills against upstream (no changes)"),
     yes: switchFlag("yes", "Accept every changed skill without prompting").pipe(Flag.withAlias("y")),
+    fleet: switchFlag("fleet", "Afterwards, save what was accepted and run `slinky fleet sync`"),
     force: forceFlag,
     ...pagerFlags,
   },
@@ -206,6 +210,10 @@ export const updateCommand = Command.make(
         const { repo } = yield* HostRepo;
         const { manifest: initial, state } = yield* loadHostState;
         let manifest = initial;
+        if (input.fleet && input.check) return yield* bail("--fleet cannot be combined with --check");
+        if (input.fleet && (yield* paths.readFleet()).length === 0) {
+          return yield* bail("--fleet needs followers; add one with `slinky fleet add <name> <ssh-target>`");
+        }
 
         // The store itself may have moved: a teammate's save that this machine
         // has not pulled yet. Say so before touching vendor skills on a stale base.
@@ -248,8 +256,6 @@ export const updateCommand = Command.make(
           if (meta.origin !== "vendor") return yield* bail(`${name} is a local skill; it cannot be updated through skills.sh`);
           if (!updatable(name)) return yield* bail(`${name} has no recorded upstream to update from`);
         }
-        const skillsShNames = selectedNames.filter((name) => usesSkillsSh(getSkill(manifest, name)));
-        const urlNames = selectedNames.filter((name) => !skillsShNames.includes(name));
         if (selectedNames.length === 0) {
           console.log(c.dim("no vendor skills to update"));
           return;
@@ -267,11 +273,26 @@ export const updateCommand = Command.make(
           return yield* bail("catalog baseline has uncommitted changes; commit or stash first (--force to override)");
         }
 
-        // 2. fetch into the live copies (skills.sh, or Slinky for URL sources); baselines untouched
-        yield* assertVendorUpdatePlacements(manifest, selectedNames, input.force);
+        // 2. ask upstream first, and fetch only what changed. skills.sh installs every skill it is
+        // handed, and one skill deleted upstream makes it refuse that skill's whole repository.
+        const statuses = new Map((yield* checkUpstream(manifest, selectedNames)).map((status) => [status.name, status.state]));
+        const stateOf = (name: string) => statuses.get(name) ?? "unchecked";
+        const named = (wanted: UpstreamState) => selectedNames.filter((name) => stateOf(name) === wanted);
+        const goneNames = named("gone");
+        // Unchecked skills (no tree provenance, or GitHub unreachable) are fetched as before.
+        const fetchNames = [...named("update"), ...named("unchecked")];
+        console.log(c.dim(`upstream: ${named("update").length} changed, ${named("current").length} current, ${goneNames.length} gone, ${named("unchecked").length} unchecked`));
+        if (goneNames.length > 0) console.log(c.yellow(`gone upstream (kept: vendored, not fetched): ${goneNames.join(", ")}`));
+        const skillsShNames = fetchNames.filter((name) => usesSkillsSh(getSkill(manifest, name)));
+        const urlNames = fetchNames.filter((name) => !skillsShNames.includes(name));
+
+        // 3. fetch into the live copies (skills.sh, or Slinky for URL sources); baselines untouched
+        yield* assertVendorUpdatePlacements(manifest, fetchNames, input.force);
+        let skillsShExit = 0;
         if (skillsShNames.length > 0) {
-          console.log(c.bold("running npx skills update…\n"));
-          yield* runSkillsUpdate(manifest, skillsShNames);
+          console.log(c.bold(`running npx skills update for ${skillsShNames.length} skill(s)…\n`));
+          skillsShExit = yield* runSkillsUpdate(manifest, skillsShNames);
+          if (skillsShExit !== 0) console.log(c.yellow(`\nskills.sh exited with ${skillsShExit}; reviewing the skills it did update`));
         }
         if (urlNames.length > 0) {
           console.log(c.bold(`fetching ${urlNames.length} skill(s) from their URLs…`));
@@ -279,17 +300,30 @@ export const updateCommand = Command.make(
           if (gone.length > 0) console.log(c.yellow(`gone upstream (kept: vendored): ${gone.join(", ")}`));
         }
 
-        // 3. detect what actually changed vs our baselines
-        const outcome = yield* detectChanges(manifest, state, selectedNames);
+        // A skills.sh failure is reported last, after its partial work is reviewed and cleaned up.
+        const finish = Effect.fn("Cli.updateFinish")(function* (accepted: ReadonlyArray<string>) {
+          if (input.fleet) yield* publishToFleet(accepted);
+          if (skillsShExit === 0) return;
+          const stuck = skillsShNames.filter((name) => stateOf(name) === "update" && !accepted.includes(name));
+          return yield* bail(`skills.sh exited with ${skillsShExit}${stuck.length > 0 ? `; not updated: ${stuck.join(", ")}` : ""}`);
+        });
+
+        if (fetchNames.length === 0) {
+          console.log(c.green("\nnothing to fetch: every selected skill matches upstream"));
+          return yield* finish([]);
+        }
+
+        // 4. detect what actually changed vs our baselines
+        const outcome = yield* detectChanges(manifest, state, fetchNames);
         if (outcome.unowned.length > 0) console.log(c.yellow(`\nunowned live placements left untouched: ${outcome.unowned.join(", ")}`));
         if (outcome.changed.length === 0 && outcome.missing.length === 0) {
           if (outcome.unowned.length === 0) console.log(c.green("\nno changes: all live copies still match the vendored baselines"));
           // The fetch installs every selected skill, including ones that are off here.
           yield* runSyncCmd(manifest, state, {});
-          return;
+          return yield* finish([]);
         }
 
-        // 4. review: one aggregate session over every change, then decide per skill
+        // 5. review: one aggregate session over every change, then decide per skill
         const pager = yield* selectPager(input);
         const pathsFor = (name: string) => {
           const meta = getSkill(manifest, name);
@@ -360,7 +394,7 @@ export const updateCommand = Command.make(
           skillsShNames.filter((name) => !outcome.unowned.includes(name)),
         );
 
-        // 5. reconcile: skills.sh installs every named skill globally, so disabled skills
+        // 6. reconcile: skills.sh installs every named skill globally, so disabled skills
         // must come back out, and enabled skills that upstream deleted come back from baseline.
         if (outcome.missing.length > 0) console.log(c.yellow(`\ngone upstream, restoring from vendored baseline: ${outcome.missing.join(", ")}`));
         console.log(c.bold("\nreconcile"));
@@ -370,9 +404,27 @@ export const updateCommand = Command.make(
           `\n${c.bold("summary:")} ${accepted.length} accepted, ${rejected.length} rejected, ` +
             `${outcome.changed.length - accepted.length - rejected.length} skipped, ${outcome.missing.length} restored, ${outcome.unowned.length} unowned`,
         );
-        if (accepted.length > 0) {
+        if (accepted.length > 0 && !input.fleet) {
           console.log(c.dim(`review with \`git diff\` then commit to lock the new baseline`));
         }
+        yield* finish(accepted);
       }),
     ),
-).pipe(Command.withDescription("Check upstream (--check) or fetch updates via skills.sh and review each diff"));
+).pipe(Command.withDescription("Check upstream (--check) or fetch updates via skills.sh and review each diff (--fleet: then save and sync the fleet)"));
+
+/** Name the updated skills in the commit, keeping the subject readable for a large batch. */
+export function updateCommitMessage(accepted: ReadonlyArray<string>): string {
+  const shown = accepted.slice(0, 8).join(", ");
+  const more = accepted.length > 8 ? ` and ${accepted.length - 8} more` : "";
+  return `Update ${accepted.length} skill(s) from upstream: ${shown}${more}`;
+}
+
+/** `update --fleet`: commit the accepted baselines, then publish and sync every follower. */
+const publishToFleet = Effect.fn("Cli.publishToFleet")(function* (accepted: ReadonlyArray<string>) {
+  if (accepted.length > 0) {
+    console.log(c.bold("\nsave"));
+    yield* saveCatalog({ message: updateCommitMessage(accepted), onEvent: renderConvergenceEvent });
+  }
+  console.log(c.bold("\nFLEET"));
+  yield* syncFleet({ onEvent: renderConvergenceEvent });
+});

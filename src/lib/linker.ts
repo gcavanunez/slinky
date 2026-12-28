@@ -1,4 +1,4 @@
-import { cpSync, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { Effect, Schema } from "effect";
 import { formatUtc, getSkill, nowUtc, OperationFailed, ProjectLink, withoutProjectLink, withProjectLink } from "../domain/model.ts";
@@ -37,6 +37,23 @@ const exists = (path: string) => {
 const symlinkPointsTo = (path: string, target: string): boolean => {
   try {
     return lstatSync(path).isSymbolicLink() && resolve(dirname(path), readlinkSync(path)) === resolve(target);
+  } catch {
+    return false;
+  }
+};
+
+/** A symlink whose target is gone. It holds nothing, so replacing or removing it loses nothing. */
+const isDanglingSymlink = (path: string): boolean => {
+  try {
+    return lstatSync(path).isSymbolicLink() && !existsSync(path);
+  } catch {
+    return false;
+  }
+};
+
+const isDirectory = (path: string): boolean => {
+  try {
+    return statSync(path).isDirectory();
   } catch {
     return false;
   }
@@ -210,7 +227,7 @@ function prepareUnlinkSync(repo: string, manifest: Manifest, state: State, skill
       if (!stat.isDirectory() || contentHash(canonical) !== link.snapshotHash) {
         throw new OperationFailed({ message: `${skill} copy in ${project} was modified since linking; use --force to remove anyway` });
       }
-    } else if (!symlinkPointsTo(canonical, join(repo, meta.path))) {
+    } else if (!symlinkPointsTo(canonical, join(repo, meta.path)) && !isDanglingSymlink(canonical)) {
       throw new OperationFailed({ message: `${skill} symlink in ${project} was replaced or retargeted; use --force to remove anyway` });
     }
   }
@@ -258,17 +275,22 @@ export const unlinkSkill = Effect.fn("Linker.unlinkSkill")(function* (manifest: 
   return prepared;
 });
 
-export type LinkStatus = "ok" | "missing" | "drifted-local" | "outdated";
+export type LinkStatus = "ok" | "missing" | "drifted-local" | "outdated" | "project-gone" | "stale-link";
 
-/** Health of a recorded link: missing paths, local edits (copy), or newer repo copy. */
+/**
+ * Health of a recorded link: its project deleted (a removed worktree, say), missing paths, a
+ * symlink left pointing at nothing (the skill moved in the catalog), local edits (copy), or a
+ * newer repo copy.
+ */
 export function checkLink(manifest: Manifest, link: ProjectLink, repo: string): LinkStatus {
+  if (!isDirectory(link.project)) return "project-gone";
   const meta = getSkill(manifest, link.skill);
   if (!meta) return "outdated";
   const canonicalRel = link.targets[0];
   const dest = join(link.project, canonicalRel);
   if (!exists(dest)) return "missing";
   if (link.mode === "symlink") {
-    if (!symlinkPointsTo(dest, join(repo, meta.path))) return "drifted-local";
+    if (!symlinkPointsTo(dest, join(repo, meta.path))) return isDanglingSymlink(dest) ? "stale-link" : "drifted-local";
   } else {
     if (!lstatSync(dest).isDirectory()) return "drifted-local";
     const live = contentHash(dest);
@@ -281,4 +303,54 @@ export function checkLink(manifest: Manifest, link: ProjectLink, repo: string): 
     if (!symlinkPointsTo(path, dest)) return "drifted-local";
   }
   return "ok";
+}
+
+/**
+ * Point a stale symlink link back at its skill's current catalog folder. The old symlink points at
+ * nothing, so replacing it discards nothing; any other state is refused.
+ */
+export const repointStaleLink = Effect.fn("Linker.repointStaleLink")(function* (manifest: Manifest, link: ProjectLink) {
+  const { repo } = yield* HostRepo;
+  return yield* tryOp(() => {
+    const meta = getSkill(manifest, link.skill);
+    if (!meta || checkLink(manifest, link, repo) !== "stale-link") {
+      throw new OperationFailed({ message: `${link.skill} link in ${link.project} is not a stale symlink` });
+    }
+    const source = join(repo, meta.path);
+    if (!existsSync(source)) throw new OperationFailed({ message: `${link.skill}: repo copy missing at ${meta.path}` });
+    const dest = join(link.project, link.targets[0]);
+    const previous = readlinkSync(dest);
+    unlinkSync(dest);
+    symlinkSync(source, dest);
+    return { previous, path: meta.path };
+  });
+});
+
+/**
+ * Exclude lines a deleted project's link may have left behind. A removed worktree's lines live in
+ * its main checkout's shared exclude file, which the record cannot name for certain, so this only
+ * looks in the nearest repository above the deleted path and reports the lines no remaining link
+ * still claims. They are reported, not removed: that file may hold the same lines for its own reasons.
+ */
+export function leftoverExcludes(link: ProjectLink, remaining: State): { readonly file: string; readonly lines: ReadonlyArray<string> } | undefined {
+  if (link.excludedTargets.length === 0) return undefined;
+  let dir = dirname(resolve(link.project));
+  while (!existsSync(join(dir, ".git"))) {
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+  const file = excludeFilePath(dir);
+  if (!file || !existsSync(file)) return undefined;
+  const present = new Set(
+    readFileSync(file, "utf8")
+      .split("\n")
+      .map((line) => line.trim()),
+  );
+  const claimed = excludesClaimed(remaining, file);
+  const lines = link.excludedTargets
+    .filter((target) => !claimed.has(target))
+    .flatMap(excludeLinesForRemoval)
+    .filter((line) => present.has(line));
+  return lines.length > 0 ? { file, lines } : undefined;
 }

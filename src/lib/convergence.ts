@@ -22,6 +22,7 @@ import {
   alignStateWithManifest,
   errorDetail,
   ExternalToolError,
+  getSkill,
   isMissingFile,
   Manifest,
   OperationFailed,
@@ -34,6 +35,7 @@ import type { Plan } from "../domain/reconcile-plan.ts";
 import { findUnindexedSkills } from "./adopt.ts";
 import { assertGitRoot, conflictedPaths, requireCleanWorktree, requireUpstream, runGit, temporaryWorktree, tryGit } from "./git.ts";
 import { contentHash, findSymlinks, walkFiles } from "./hash.ts";
+import { checkLink, repointStaleLink } from "./linker.ts";
 import { ManifestStore } from "./manifest.ts";
 import { HostRepo, Paths } from "./paths.ts";
 import { apply, observe, reconcileCatalog, planInstallation } from "./reconcile.ts";
@@ -57,7 +59,7 @@ import { findDriftingVendors, vendorRestore } from "./vendor-ops.ts";
 export type ConvergenceTone = "dim" | "error" | "success" | "warning";
 
 export type ConvergenceEvent =
-  | { readonly type: "section"; readonly title: "save" | "pull" | "reconcile" | "restore" | "finalize" | "publish" | "followers"; readonly leadingBlank: boolean }
+  | { readonly type: "section"; readonly title: "save" | "pull" | "reconcile" | "restore" | "finalize" | "links" | "publish" | "followers"; readonly leadingBlank: boolean }
   | { readonly type: "message"; readonly message: string; readonly tone?: ConvergenceTone }
   | { readonly type: "git-output"; readonly stdout: string; readonly stderr: string }
   /** One follower finished its step of a fleet sync; status is null when ssh never ran. */
@@ -795,6 +797,31 @@ const restoreAllVendorDrift = Effect.fn("Convergence.restoreAllVendorDrift")(fun
   return targets;
 });
 
+/**
+ * Point symlink links that a catalog move left dangling at their skill's new folder, and mention
+ * links whose project folder is gone. Says nothing while every link is healthy.
+ */
+const tendProjectLinks = Effect.fn("Convergence.tendProjectLinks")(function* (manifest: Manifest, state: State, dryRun: boolean, sink: ConvergenceEventSink | undefined) {
+  const { repo } = yield* HostRepo;
+  const health = state.projectLinks.map((link) => ({ link, status: checkLink(manifest, link, repo) }));
+  const stale = health.filter((entry) => entry.status === "stale-link").map((entry) => entry.link);
+  const gone = health.filter((entry) => entry.status === "project-gone").length;
+  if (stale.length === 0 && gone === 0) return;
+  yield* section(sink, "links", true);
+  for (const link of stale) {
+    const path = getSkill(manifest, link.skill)?.path ?? link.skill;
+    if (dryRun) {
+      yield* message(sink, `would point the stale ${link.skill} symlink in ${link.project} at ${path}`);
+      continue;
+    }
+    yield* repointStaleLink(manifest, link).pipe(
+      Effect.flatMap(() => message(sink, `${link.skill}: pointed the stale symlink in ${link.project} at ${path}`)),
+      Effect.catch((error) => message(sink, `warn: ${link.skill} in ${link.project}: ${error.message}`, "warning")),
+    );
+  }
+  if (gone > 0) yield* message(sink, `${gone} link(s) point at projects that no longer exist; \`slinky links --prune\` forgets them`);
+});
+
 const followCatalog = Effect.fn("Convergence.followCatalog")(function* (options: SyncCatalogOptions) {
   const git = yield* inspectSyncGit();
   if (!git.hasUpstream) return yield* bail("follower sync needs a Git skills host with a configured upstream to pull from");
@@ -813,6 +840,11 @@ const followCatalog = Effect.fn("Convergence.followCatalog")(function* (options:
       yield* section(options.onEvent, "finalize", true);
       yield* renderReconciliation(manifest, state, options);
     }
+  }
+  if (options.dryRun) yield* tendProjectLinks(pulled.manifest, pulled.state, true, options.onEvent);
+  else {
+    const { manifest, state } = yield* loadHostState;
+    yield* tendProjectLinks(manifest, state, false, options.onEvent);
   }
   return { restored } satisfies SyncCatalogReport;
 });
@@ -839,6 +871,7 @@ export const syncCatalog = Effect.fn("Convergence.syncCatalog")(function* (optio
     yield* section(options.onEvent, "restore", true);
     const restored = yield* restoreAllVendorDrift(projected.manifest, true, options.onEvent);
     if (restored.length > 0) yield* message(options.onEvent, "would reconcile global stores again after restoring vendor drift");
+    yield* tendProjectLinks(projected.manifest, projected.state, true, options.onEvent);
     return { restored } satisfies SyncCatalogReport;
   }
 
@@ -868,6 +901,7 @@ export const syncCatalog = Effect.fn("Convergence.syncCatalog")(function* (optio
     yield* section(options.onEvent, "finalize", true);
     yield* renderReconciliation(manifest, state, options);
   }
+  yield* tendProjectLinks(manifest, state, false, options.onEvent);
   return { restored } satisfies SyncCatalogReport;
 });
 

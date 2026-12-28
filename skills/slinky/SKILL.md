@@ -173,7 +173,9 @@ Run an interactive update for selected vendor skills:
 slinky update <skill...>
 ```
 
-Slinky first seeds selected entries in the machine skills.sh lock from committed `.skill-lock.json`, then runs `npx skills update`, compares live copies with committed baselines, and asks whether to accept, reject, or skip each change. Accepted updates advance both content and provenance; rejected or skipped updates leave the committed provenance unchanged. This makes source selection consistent across machines sharing a host commit.
+Slinky first checks upstream and keeps only the skills that changed or could not be checked; current skills are skipped and skills gone upstream are reported and kept. It seeds those entries in the machine skills.sh lock from committed `.skill-lock.json`, hides every other lock entry while `npx skills update` runs (one dead entry would make skills.sh refuse its whole repository), then compares live copies with committed baselines and asks whether to accept, reject, or skip each change. Accepted updates advance both content and provenance; rejected or skipped updates leave the committed provenance unchanged. This makes source selection consistent across machines sharing a host commit. If skills.sh fails partway, what it updated still goes to review, disabled skills it installed are removed, and the command exits non-zero naming the skills that were not updated.
+
+On a fleet leader, `slinky update --yes --fleet` also commits the accepted baselines and runs `slinky fleet sync`. Run it only when the user wants every follower updated in the same step.
 
 Inspect or resolve a specific drift directly:
 
@@ -288,10 +290,13 @@ Inspect and remove links with:
 
 ```bash
 slinky links --check
+slinky links --prune --dry-run
 slinky unlink <skill> /path/to/project
 ```
 
 Copy mode records a snapshot hash and refuses to remove locally modified content. Symlink mode refuses to remove a path that was replaced or retargeted. Inspect first; use `--force` only when the user intends to discard the conflicting path.
+
+`links --check` statuses beyond `ok`, `outdated`, `drifted-local`, and `missing`: `stale-link` is a symlink pointing at nothing because the skill moved to another catalog folder, and `slinky sync` points it at the new folder. `project-gone` means the project folder was deleted (often a removed worktree); `slinky links --prune` forgets those records without touching disk, and reports exclude lines that may remain in the main checkout for the user to remove.
 
 ## Bootstrap
 

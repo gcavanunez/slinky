@@ -126,7 +126,7 @@ Status columns are `on` (enabled), `live` (global store state), `project` (place
 
 ## Sync, save, push, pull
 
-`sync` is the complete convergence workflow: it saves reviewed catalog changes, pulls and rebases the configured upstream when present, reconciles global stores, and restores every live vendor copy to the resulting catalog baseline. Because that final step discards live vendor drift, run `slinky diff` or `slinky sync --dry-run` first when the drift has not already been reviewed. A host without Git or an upstream still runs the local reconcile and restore phases. `slinky sync --pull` remains accepted as a compatibility alias.
+`sync` is the complete convergence workflow: it saves reviewed catalog changes, pulls and rebases the configured upstream when present, reconciles global stores, and restores every live vendor copy to the resulting catalog baseline. Because that final step discards live vendor drift, run `slinky diff` or `slinky sync --dry-run` first when the drift has not already been reviewed. A host without Git or an upstream still runs the local reconcile and restore phases. Last, it points [project link](#project-links) symlinks left at a moved skill's old folder at its new one, and mentions links to projects that no longer exist; this `links` step only prints when there is something to report. `slinky sync --pull` remains accepted as a compatibility alias.
 
 ### Save
 
@@ -217,18 +217,22 @@ Afterwards Slinky clears the staging directory, removes the `.claude` symlink sk
 ```bash
 slinky update --check             # compare against upstream, change nothing
 slinky update [skill...]          # fetch, review, decide per skill
+slinky update --yes --fleet       # accept everything, save, then sync the fleet
 ```
 
-Only vendor skills with persisted GitHub tree provenance can be checked. Well-known, unknown, private, rate-limited, or otherwise untracked sources appear as `unchecked`.
+Only vendor skills with persisted GitHub tree provenance (or a URL source) can be checked. Well-known, unknown, private, rate-limited, or otherwise untracked sources appear as `unchecked`.
 
 `slinky update` keeps the committed vendor baseline separate from the live copy updated by `npx skills`:
 
 1. Fetch the store's tracking branch and refuse if commits are waiting to be pulled, so a vendor update never lands on a base a teammate has already moved past (`--force` overrides; an unreachable remote only warns). `update --check` reports the same comparison.
 2. Require a clean `vendor/`, `skills/`, manifest, and `.skill-lock.json` baseline.
-3. Seed selected entries in the machine's skills.sh lock from the committed host lock.
-4. Run the upstream update against the live global store.
-5. Open every changed skill in one aggregate pager session, then show each change in turn.
-6. Accept the new content and provenance baseline, restore the old baseline, or leave the change for later.
+3. Check upstream, as `update --check` does, and fetch only the skills that changed or could not be checked. Skills that are current are skipped, and skills gone upstream are reported and kept as vendored.
+4. Seed those entries in the machine's skills.sh lock from the committed host lock, and hide every other entry while skills.sh runs. skills.sh refuses a whole repository when its lock lists one skill that no longer exists there, such as one its author merged into another; hiding the rest keeps one dead entry from blocking every other skill in that repository. The hidden entries are put back afterwards.
+5. Run the upstream update against the live global store. If skills.sh fails partway, the skills it did update still go to review, skills it installed that are off on this machine are removed again, and the command exits non-zero naming the skills that were not updated.
+6. Open every changed skill in one aggregate pager session, then show each change in turn.
+7. Accept the new content and provenance baseline, restore the old baseline, or leave the change for later.
+
+With `--fleet`, `update` then commits the accepted baselines (`Update N skill(s) from upstream: …`) and runs `slinky fleet sync`, so every follower gets the new versions in the same step. It needs registered followers. Like `fleet sync`, it restores vendor drift, including live copies you chose to skip during review.
 
 This makes update source selection consistent across machines sharing the same host commit. On an older host, `slinky save` creates `.skill-lock.json` from manifest provenance and compatible machine metadata before committing it.
 
@@ -281,10 +285,24 @@ Inspect and remove recorded links:
 
 ```bash
 slinky links --check
+slinky links --prune [--dry-run]
 slinky unlink frontend-design /path/to/project
 ```
 
-Slinky refuses to remove modified copies or replaced symlinks unless `--force` is explicitly requested.
+`links --check` reports each link as:
+
+| status | meaning |
+|---|---|
+| `ok` | in place and current |
+| `outdated` | a copy of an older catalog version; unlink and link again to refresh it |
+| `drifted-local` | the copy was edited, or the path was replaced or pointed somewhere else |
+| `missing` | the project exists but the linked path is gone |
+| `stale-link` | a symlink pointing at nothing, left behind when the skill moved to another catalog folder (re-vendored under a new owner, say). `slinky sync` points it at the skill's current folder |
+| `project-gone` | the project folder no longer exists, such as a removed worktree. `slinky links --prune` forgets these records; nothing on disk changes |
+
+Slinky refuses to remove modified copies or replaced symlinks unless `--force` is explicitly requested. A symlink pointing at nothing holds no content, so `unlink` removes it without `--force`.
+
+A removed worktree's exclude lines live in the main checkout's shared exclude file, which its record cannot name for certain. `links --prune` looks in the repository above the deleted folder and reports lines there that no remaining link claims, so you can remove them; it does not edit that file.
 
 If a linked skill's `.agents/skills/<name>` disappears outside Slinky, for example deleted by hand or lost when a worktree is removed and recreated at the same path, linking it again replaces the stale record instead of asking you to unlink first.
 
@@ -350,7 +368,7 @@ slinky config diff-pager [hunk|delta|none]
 slinky config editor [<command>|none] # e.g. "code -w"; falls back to $VISUAL, $EDITOR, nvim
 slinky config theme [<id>|none]       # e.g. nord, catppuccin-latte; t in the TUI lists them
 slinky update --check
-slinky update [skill...] [--yes] [--hunk|--delta|--pager <hunk|delta>|--no-pager]
+slinky update [skill...] [--yes] [--fleet] [--hunk|--delta|--pager <hunk|delta>|--no-pager]
 slinky skills add <source> [--skill <name>...]
 slinky skills add <url-to-SKILL.md> [--owner <dir>]   # a skill published on a website
 slinky diff [skill...] [--patch|--hunk|--delta|--pager <hunk|delta>|--no-pager]
@@ -365,5 +383,6 @@ slinky save [-m|--message <message>]
 slinky link <skill> [project] [--copy|--symlink] [--no-exclude] [--no-claude]
 slinky unlink <skill> [project] [--force]
 slinky links [--check]
+slinky links --prune [--dry-run]      # forget links to deleted projects
 slinky verify
 ```

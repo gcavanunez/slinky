@@ -14,7 +14,7 @@ import { ManifestStore } from "./manifest.ts";
 import { invocationPreference } from "../domain/model.ts";
 import { HostRepo, Paths } from "./paths.ts";
 import { observe, observeEntry } from "./reconcile.ts";
-import { seedGlobalSkillLock } from "./skill-lock.ts";
+import { seedGlobalSkillLock, withIsolatedGlobalSkillLock } from "./skill-lock.ts";
 
 export type UpstreamState = "current" | "update" | "gone" | "unchecked";
 
@@ -32,10 +32,10 @@ interface CheckTarget {
   localHash: string;
 }
 
-function checkTargets(manifest: Manifest): CheckTarget[] {
+function checkTargets(manifest: Manifest, names: ReadonlySet<string> | undefined): CheckTarget[] {
   const out: CheckTarget[] = [];
   for (const [name, meta] of Object.entries(manifest.skills)) {
-    if (meta.origin !== "vendor") continue;
+    if (meta.origin !== "vendor" || (names && !names.has(name))) continue;
     if (meta.upstream.kind !== "github" || meta.upstream.tracking.kind !== "tree") continue;
     const folder = posix.dirname(meta.upstream.tracking.path);
     out.push({
@@ -76,6 +76,8 @@ export interface GitHubInterface {
   readonly contentsShas: (repo: string, parent: string) => Effect.Effect<ReadonlyMap<string, string>, GitHubError>;
 }
 
+const defaultGitHubApi = "https://api.github.com";
+
 export class GitHub extends Context.Service<GitHub, GitHubInterface>()("slinky/GitHub") {
   static readonly layer: Layer.Layer<GitHub, never, HttpClient.HttpClient> = Layer.effect(
     GitHub,
@@ -85,10 +87,17 @@ export class GitHub extends Context.Service<GitHub, GitHubInterface>()("slinky/G
         Effect.map(Option.filter((value) => value.trim() !== "")),
         Effect.orDie,
       );
+      // Another API root (a test double, say) never receives the person's GitHub token.
+      const api = yield* Config.string("SLINKY_GITHUB_API").pipe(
+        Config.withDefault(defaultGitHubApi),
+        Effect.map((value) => value.trim().replace(/\/+$/, "") || defaultGitHubApi),
+        Effect.orDie,
+      );
       // Anonymous GitHub API access allows 60 requests an hour, too few for a large
       // catalog. Resolved on the first request so commands that never check pay nothing.
       let token: string | undefined | null = null;
       const githubToken = () => {
+        if (api !== defaultGitHubApi) return undefined;
         if (token === null) token = Option.getOrUndefined(envToken) ?? ghCliToken();
         return token;
       };
@@ -111,7 +120,7 @@ export class GitHub extends Context.Service<GitHub, GitHubInterface>()("slinky/G
           if (separator < 0) return yield* Effect.fail(new GitHubError({ message: "invalid GitHub cache key" }));
           const repo = key.slice(0, separator);
           const parent = key.slice(separator + 1);
-          const response = yield* client.get(`https://api.github.com/repos/${repo}/contents/${parent}`);
+          const response = yield* client.get(`${api}/repos/${repo}/contents/${parent}`);
           const entries = yield* HttpClientResponse.schemaBodyJson(GitHubContents)(response);
           return new Map(entries.map((entry) => [entry.name, entry.sha]));
         }).pipe(Effect.mapError((error) => new GitHubError({ message: errorDetail(error) })));
@@ -134,10 +143,12 @@ export class GitHub extends Context.Service<GitHub, GitHubInterface>()("slinky/G
 /**
  * Compare persisted git tree hashes against GitHub without downloading
  * anything. Skills without tree provenance are reported as "unchecked".
+ * With `names`, only those skills are checked.
  */
-export const checkUpstream = Effect.fn("Update.checkUpstream")(function* (manifest: Manifest) {
+export const checkUpstream = Effect.fn("Update.checkUpstream")(function* (manifest: Manifest, names?: ReadonlyArray<string>) {
   const github = yield* GitHub;
-  const targets = checkTargets(manifest);
+  const only = names ? new Set(names) : undefined;
+  const targets = checkTargets(manifest, only);
   const checked = new Map<string, UpstreamStatus>();
 
   const groups = new Map<string, CheckTarget[]>();
@@ -177,7 +188,7 @@ export const checkUpstream = Effect.fn("Update.checkUpstream")(function* (manife
   yield* Effect.forEach(
     Object.entries(manifest.skills),
     ([name, meta]) => {
-      if (meta.origin !== "vendor" || meta.upstream.kind !== "url") return Effect.void;
+      if (meta.origin !== "vendor" || meta.upstream.kind !== "url" || (only && !only.has(name))) return Effect.void;
       const host = new URL(meta.upstream.url).host;
       return fetchUrlSkill(meta.upstream.url, meta.upstream.files).pipe(
         Effect.map((fetched): UpstreamStatus => {
@@ -192,7 +203,7 @@ export const checkUpstream = Effect.fn("Update.checkUpstream")(function* (manife
   );
 
   return Object.entries(manifest.skills)
-    .filter(([, meta]) => meta.origin === "vendor")
+    .filter(([name, meta]) => meta.origin === "vendor" && (!only || only.has(name)))
     .map(([name]): UpstreamStatus => checked.get(name) ?? { name, state: "unchecked", detail: "no persisted upstream tree" });
 });
 
@@ -228,29 +239,33 @@ export const runUrlUpdate = Effect.fn("Update.runUrlUpdate")(function* (manifest
   return gone;
 });
 
-/** Run skills.sh against the global store (writes live copies + lock file). */
+/**
+ * Run skills.sh against the global store (writes live copies + lock file) and return its exit
+ * status. A failure can still have updated some skills, so the caller reviews and reconciles
+ * either way. skills.sh sees only the named skills' lock entries (see withIsolatedGlobalSkillLock).
+ */
 export const runSkillsUpdate = Effect.fn("Update.runSkillsUpdate")(function* (manifest: Manifest, names: ReadonlyArray<string>) {
   yield* seedGlobalSkillLock(manifest, names);
   const paths = yield* Paths;
   const { repo } = yield* HostRepo;
   const store = yield* ManifestStore;
   const state = yield* store.loadState(manifest);
-  const res = yield* Effect.sync(() => {
-    try {
-      for (const name of names) prepareInvocationUpdate(join(paths.agentsSkills, name));
-      return spawnSync("npx", ["-y", "skills", "update", ...names, "-g", "-y"], { stdio: "inherit" });
-    } finally {
-      for (const name of names) {
-        const meta = getSkill(manifest, name);
-        const live = join(paths.agentsSkills, name);
-        if (meta && observeEntry(live).kind === "dir") decorateInstalled(live, join(repo, meta.path), invocationPreference(manifest, state, name));
+  const res = yield* withIsolatedGlobalSkillLock(
+    names,
+    Effect.sync(() => {
+      try {
+        for (const name of names) prepareInvocationUpdate(join(paths.agentsSkills, name));
+        return spawnSync("npx", ["-y", "skills", "update", ...names, "-g", "-y"], { stdio: "inherit" });
+      } finally {
+        for (const name of names) {
+          const meta = getSkill(manifest, name);
+          const live = join(paths.agentsSkills, name);
+          if (meta && observeEntry(live).kind === "dir") decorateInstalled(live, join(repo, meta.path), invocationPreference(manifest, state, name));
+        }
       }
-    }
-  });
-  const code = res.status ?? 1;
-  if (code !== 0) {
-    return yield* Effect.fail(new ExternalToolError({ tool: "npx skills", message: `skills.sh exited with ${code}` }));
-  }
+    }),
+  );
+  return res.status ?? 1;
 });
 
 /**

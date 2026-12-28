@@ -354,6 +354,35 @@ export const seedGlobalSkillLock = Effect.fn("SkillLock.seedGlobal")(function* (
   });
 });
 
+/**
+ * Run `effect` while the machine lock lists only `names`, then put every other entry back.
+ *
+ * skills.sh refuses a whole source when any entry it lists from that source is gone upstream, even
+ * one it was not asked to update (a skill its author merged away, an old name). Setting the rest
+ * aside keeps one dead entry from blocking a repository. Afterwards the lock holds the set-aside
+ * entries plus whatever skills.sh wrote; if its file cannot be read, the original is restored.
+ */
+export const withIsolatedGlobalSkillLock = <A, E, R>(names: ReadonlyArray<string>, effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const paths = yield* Paths;
+    const before = readSkillLockFile(paths.skillLock);
+    if (before.warning) return yield* Effect.fail(before.warning);
+    const shown = Object.fromEntries(names.flatMap((name) => (before.entries[name] ? [[name, before.entries[name]] as const] : [])));
+    yield* Effect.try({
+      try: () => writeLockFile(paths.skillLock, { ...before.root, version: skillLockVersion, skills: sortedEntries(shown) }),
+      catch: (error) => (error instanceof SkillLockDecodeError ? error : new SkillLockDecodeError(paths.skillLock, "write", errorDetail(error))),
+    });
+    return yield* effect.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          const after = readSkillLockFile(paths.skillLock);
+          if (!after.exists || after.warning) restoreSkillLockFile(paths.skillLock, before);
+          else writeLockFile(paths.skillLock, { ...after.root, version: skillLockVersion, skills: sortedEntries({ ...before.entries, ...after.entries }) });
+        }),
+      ),
+    );
+  });
+
 /** Remove retired provenance only when the machine entry belongs to the old catalog skill. */
 export const pruneGlobalSkillLockEntries = Effect.fn("SkillLock.pruneGlobal")(function* (
   manifest: Manifest,

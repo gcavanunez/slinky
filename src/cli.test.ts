@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Schema } from "effect";
 import packageJson from "../package.json" with { type: "json" };
 import { Manifest } from "./domain/model.ts";
@@ -11,6 +11,32 @@ import { installationPaths } from "./lib/invocation.ts";
 
 const roots: string[] = [];
 setDefaultTimeout(30_000);
+
+// Every spawned CLI asks this stand-in instead of GitHub. A request for <fixture>/github/repos/<owner>/<repo>/contents/<parent>
+// answers with that path plus ".json", written by the test (see githubAnswers), or 404, which leaves a skill "unchecked".
+// It runs in its own process: runCli blocks this one until the CLI exits.
+const githubStub = Bun.spawn(
+  [
+    process.execPath,
+    "-e",
+    `const server = Bun.serve({ port: 0, async fetch(request) {
+      const file = Bun.file(decodeURIComponent(new URL(request.url).pathname).replace(/\\/+$/, "") + ".json");
+      return (await file.exists()) ? new Response(file) : new Response('{"message":"Not Found"}', { status: 404 });
+    } });
+    console.log(server.port);`,
+  ],
+  { stdout: "pipe" },
+);
+const githubPort = (await githubStub.stdout.getReader().read()).value;
+const githubApi = `http://127.0.0.1:${new TextDecoder().decode(githubPort).trim()}`;
+afterAll(() => githubStub.kill());
+
+/** Answer the stand-in GitHub's listing of <repo>/<parent> for the fixture at `root`. */
+function githubAnswers(root: string, repo: string, parent: string, entries: Record<string, string>): void {
+  const file = join(root, "github", "repos", repo, "contents", `${parent}.json`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(Object.entries(entries).map(([name, sha]) => ({ name, sha }))));
+}
 const decodeEncodedManifest = Schema.decodeUnknownSync(Schema.toEncoded(Manifest));
 const gitIdentity = {
   GIT_AUTHOR_NAME: "Slinky Test",
@@ -65,7 +91,7 @@ function fixture(disabledSkills: ReadonlyArray<string> = []) {
 function runCli(host: string, home: string, args: ReadonlyArray<string>, env: Record<string, string | undefined> = {}) {
   const cli = join(import.meta.dir, "cli.ts");
   return Bun.spawnSync([process.execPath, cli, ...args], {
-    env: { ...process.env, HOME: home, SLINKY_REPO: host, ...env },
+    env: { ...process.env, HOME: home, SLINKY_REPO: host, SLINKY_GITHUB_API: `${githubApi}${join(dirname(host), "github")}`, ...env },
   });
 }
 
@@ -136,6 +162,49 @@ function addDriftingVendor(f: ReturnType<typeof fixture>, name = "drifting"): vo
     vendoredAt: null,
   };
   writeFileSync(join(f.host, "skills.manifest.json"), `${JSON.stringify(manifest)}\n`);
+}
+
+/** A vendor skill with committed provenance (upstream tree "a"×40 in kitlangton/skills), ready for `slinky update`. */
+function addUpdatableVendor(f: ReturnType<typeof fixture>, name: string): void {
+  const baseline = join(f.host, "vendor", "kitlangton", name);
+  const live = join(f.home, ".agents", "skills", name);
+  mkdirSync(baseline, { recursive: true });
+  mkdirSync(live, { recursive: true });
+  writeFileSync(join(baseline, "SKILL.md"), `# ${name}\n`);
+  writeFileSync(join(live, "SKILL.md"), `# ${name}\n`);
+  const manifest = JSON.parse(readFileSync(join(f.host, "skills.manifest.json"), "utf8"));
+  manifest.skills[name] = {
+    origin: "vendor",
+    path: `vendor/kitlangton/${name}`,
+    contentHash: contentHash(baseline),
+    upstream: {
+      kind: "github",
+      repository: "kitlangton/skills",
+      url: "https://github.com/kitlangton/skills.git",
+      tracking: { kind: "tree", path: `skills/${name}/SKILL.md`, hash: "a".repeat(40) },
+    },
+    vendoredAt: null,
+  };
+  writeFileSync(join(f.host, "skills.manifest.json"), `${JSON.stringify(manifest)}\n`);
+  const lockPath = join(f.host, ".skill-lock.json");
+  const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : { version: 3, skills: {} };
+  lock.skills[name] = {
+    source: "kitlangton/skills",
+    sourceType: "github",
+    sourceUrl: "https://github.com/kitlangton/skills.git",
+    skillPath: `skills/${name}/SKILL.md`,
+    skillFolderHash: "a".repeat(40),
+  };
+  writeFileSync(lockPath, `${JSON.stringify(lock)}\n`);
+}
+
+/** An `npx` on PATH that runs `script` in place of skills.sh. */
+function fakeNpx(root: string, script: string): string {
+  const bin = join(root, "update-bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "npx"), `#!/bin/sh\nprintf '%s\\n' "$@" > "$HOME/npx-args"\n${script}\n`);
+  chmodSync(join(bin, "npx"), 0o755);
+  return bin;
 }
 
 function recordingPager(root: string, name: "hunk" | "delta"): string {
@@ -1264,6 +1333,31 @@ exec sh -c "$1"
     expect(readFileSync(join(leader.root, "ssh-destinations"), "utf8").trim().split("\n").sort()).toEqual(["box.local", "box.local", "gone.local"]);
   }, 60_000);
 
+  test("update --fleet saves what it accepted and syncs every follower", () => {
+    const leader = fixture();
+    addUpdatableVendor(leader, "alpha");
+    initializeGitFixture(leader.host, leader.home);
+    const remote = attachRemote(leader);
+    const follower = join(leader.root, "update-follower");
+    const followerHome = join(leader.root, "update-follower-home");
+    expect(Bun.spawnSync(["git", "clone", "-q", remote, follower]).exitCode).toBe(0);
+    mkdirSync(followerHome, { recursive: true });
+    expect(runCli(follower, followerHome, ["sync", "--follower"]).exitCode).toBe(0);
+    expect(runCli(leader.host, leader.home, ["init", leader.host]).exitCode).toBe(0);
+    expect(runCli(leader.host, leader.home, ["fleet", "add", "box", "box.local", "--command", remoteSlinky(follower, followerHome)]).exitCode).toBe(0);
+    githubAnswers(leader.root, "kitlangton/skills", "skills", { alpha: "b".repeat(40) });
+    const npx = fakeNpx(leader.root, `printf '# alpha upstream\\n' > "$HOME/.agents/skills/alpha/SKILL.md"`);
+
+    const result = runCli(leader.host, leader.home, ["update", "--yes", "--fleet"], { PATH: `${fakeSsh(leader.root)}:${npx}:${process.env.PATH ?? ""}` });
+
+    if (result.exitCode !== 0) throw new Error(failed(result));
+    expect(runGit(leader.host, ["log", "-1", "--format=%s"]).stdout.toString().trim()).toBe("Update 1 skill(s) from upstream: alpha");
+    expect(runGit(leader.host, ["status", "--porcelain"]).stdout.toString()).toBe("");
+    expect(headOf(follower)).toBe(headOf(leader.host));
+    expect(readFileSync(join(followerHome, ".agents", "skills", "alpha", "SKILL.md"), "utf8")).toBe("# alpha upstream\n");
+    expect(result.stdout.toString()).toContain("1 follower(s) synced");
+  }, 60_000);
+
   test("a shared profile edited on the leader reaches a follower that keeps its own change", () => {
     const { leader, follower, followerHome } = leaderWithFollower("profile");
     const ok = (result: ReturnType<typeof runCli>) => {
@@ -1667,40 +1761,6 @@ printf '%s\n' '${lock}' > "$HOME/.agents/.skill-lock.json"
     });
   });
 
-  /** A vendor skill with committed provenance, ready for `slinky update`. */
-  function addUpdatableVendor(f: ReturnType<typeof fixture>, name: string): void {
-    const baseline = join(f.host, "vendor", "kitlangton", name);
-    const live = join(f.home, ".agents", "skills", name);
-    mkdirSync(baseline, { recursive: true });
-    mkdirSync(live, { recursive: true });
-    writeFileSync(join(baseline, "SKILL.md"), `# ${name}\n`);
-    writeFileSync(join(live, "SKILL.md"), `# ${name}\n`);
-    const manifest = JSON.parse(readFileSync(join(f.host, "skills.manifest.json"), "utf8"));
-    manifest.skills[name] = {
-      origin: "vendor",
-      path: `vendor/kitlangton/${name}`,
-      contentHash: contentHash(baseline),
-      upstream: {
-        kind: "github",
-        repository: "kitlangton/skills",
-        url: "https://github.com/kitlangton/skills.git",
-        tracking: { kind: "tree", path: `skills/${name}/SKILL.md`, hash: "a".repeat(40) },
-      },
-      vendoredAt: null,
-    };
-    writeFileSync(join(f.host, "skills.manifest.json"), `${JSON.stringify(manifest)}\n`);
-    const lockPath = join(f.host, ".skill-lock.json");
-    const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : { version: 3, skills: {} };
-    lock.skills[name] = {
-      source: "kitlangton/skills",
-      sourceType: "github",
-      sourceUrl: "https://github.com/kitlangton/skills.git",
-      skillPath: `skills/${name}/SKILL.md`,
-      skillFolderHash: "a".repeat(40),
-    };
-    writeFileSync(lockPath, `${JSON.stringify(lock)}\n`);
-  }
-
   test("update reviews every changed skill in one pager session", () => {
     const f = fixture();
     addUpdatableVendor(f, "alpha");
@@ -1845,7 +1905,97 @@ printf '%s\\n' '# beta upstream' > "$HOME/.agents/skills/beta/SKILL.md"
     expect(readFileSync(join(f.host, "vendor/kitlangton/alpha/SKILL.md"), "utf8")).toBe("# alpha\n");
   });
 
-  test("update seeds skills.sh from the committed host lock", () => {
+  test("update hands skills.sh only the skills that changed upstream", () => {
+    const f = fixture();
+    for (const name of ["current", "changed", "merged-away"]) addUpdatableVendor(f, name);
+    initializeGitFixture(f.host, f.home);
+    githubAnswers(f.root, "kitlangton/skills", "skills", { current: "a".repeat(40), changed: "b".repeat(40) });
+    const bin = fakeNpx(f.root, `printf '# changed upstream\\n' > "$HOME/.agents/skills/changed/SKILL.md"`);
+
+    const result = runCli(f.host, f.home, ["update", "--yes"], { PATH: `${bin}:${process.env.PATH ?? ""}` });
+
+    expect(result.exitCode, result.stderr.toString() + result.stdout.toString()).toBe(0);
+    expect(readFileSync(join(f.home, "npx-args"), "utf8").trim().split("\n")).toEqual(["-y", "skills", "update", "changed", "-g", "-y"]);
+    const out = stripAnsi(result.stdout.toString());
+    expect(out).toContain("upstream: 1 changed, 1 current, 1 gone, 0 unchecked");
+    expect(out).toContain("gone upstream (kept: vendored, not fetched): merged-away");
+    expect(readFileSync(join(f.host, "vendor/kitlangton/changed/SKILL.md"), "utf8")).toBe("# changed upstream\n");
+    expect(existsSync(join(f.host, "vendor/kitlangton/merged-away/SKILL.md"))).toBe(true);
+  });
+
+  test("update does not run skills.sh when every selected skill matches upstream", () => {
+    const f = fixture();
+    addUpdatableVendor(f, "alpha");
+    initializeGitFixture(f.host, f.home);
+    githubAnswers(f.root, "kitlangton/skills", "skills", { alpha: "a".repeat(40) });
+    const bin = fakeNpx(f.root, "exit 9");
+
+    const result = runCli(f.host, f.home, ["update"], { PATH: `${bin}:${process.env.PATH ?? ""}` });
+
+    expect(result.exitCode, result.stderr.toString() + result.stdout.toString()).toBe(0);
+    expect(existsSync(join(f.home, "npx-args"))).toBe(false);
+    expect(result.stdout.toString()).toContain("nothing to fetch: every selected skill matches upstream");
+  });
+
+  test("a failed skills.sh run still keeps what it updated and removes what it installed that is off", () => {
+    const f = fixture();
+    addUpdatableVendor(f, "alpha");
+    addUpdatableVendor(f, "beta");
+    initializeGitFixture(f.host, f.home);
+    githubAnswers(f.root, "kitlangton/skills", "skills", { alpha: "b".repeat(40), beta: "b".repeat(40) });
+    expect(runCli(f.host, f.home, ["disable", "beta"]).exitCode).toBe(0);
+    // skills.sh updates alpha, installs beta (off here), then fails on another source.
+    const bin = fakeNpx(
+      f.root,
+      `printf '# alpha upstream\\n' > "$HOME/.agents/skills/alpha/SKILL.md"
+mkdir -p "$HOME/.agents/skills/beta"
+printf '# beta upstream\\n' > "$HOME/.agents/skills/beta/SKILL.md"
+exit 1`,
+    );
+
+    const result = runCli(f.host, f.home, ["update", "--yes"], { PATH: `${bin}:${process.env.PATH ?? ""}` });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain("skills.sh exited with 1");
+    expect(stripAnsi(result.stdout.toString())).toContain("summary: 2 accepted");
+    expect(readFileSync(join(f.host, "vendor/kitlangton/alpha/SKILL.md"), "utf8")).toBe("# alpha upstream\n");
+    expect(existsSync(join(f.home, ".agents/skills/beta"))).toBe(false);
+  });
+
+  test("a lock entry gone upstream is set aside while skills.sh runs, then kept", () => {
+    const f = fixture();
+    addUpdatableVendor(f, "alpha");
+    initializeGitFixture(f.host, f.home);
+    githubAnswers(f.root, "kitlangton/skills", "skills", { alpha: "b".repeat(40) });
+    const lockPath = join(f.home, ".agents", ".skill-lock.json");
+    mkdirSync(dirname(lockPath), { recursive: true });
+    // An old name from the same repository that skills.sh would refuse the whole source over.
+    const dead = { source: "kitlangton/skills", sourceType: "github", skillPath: "skills/renamed/SKILL.md", skillFolderHash: "c".repeat(40) };
+    writeFileSync(lockPath, `${JSON.stringify({ version: 3, skills: { renamed: dead } })}\n`);
+    const bin = fakeNpx(f.root, `grep -q '"renamed"' "$HOME/.agents/.skill-lock.json" && exit 1\nprintf '# alpha upstream\\n' > "$HOME/.agents/skills/alpha/SKILL.md"`);
+
+    const result = runCli(f.host, f.home, ["update", "--yes"], { PATH: `${bin}:${process.env.PATH ?? ""}` });
+
+    expect(result.exitCode, result.stderr.toString() + result.stdout.toString()).toBe(0);
+    expect(readFileSync(join(f.host, "vendor/kitlangton/alpha/SKILL.md"), "utf8")).toBe("# alpha upstream\n");
+    expect(JSON.parse(readFileSync(lockPath, "utf8")).skills.renamed).toEqual(dead);
+  });
+
+  test("update --fleet refuses --check and a machine with no followers", () => {
+    const f = fixture();
+    addUpdatableVendor(f, "alpha");
+    initializeGitFixture(f.host, f.home);
+
+    const withCheck = runCli(f.host, f.home, ["update", "--check", "--fleet"]);
+    const alone = runCli(f.host, f.home, ["update", "--fleet"]);
+
+    expect(withCheck.exitCode).toBe(1);
+    expect(withCheck.stderr.toString()).toContain("--fleet cannot be combined with --check");
+    expect(alone.exitCode).toBe(1);
+    expect(alone.stderr.toString()).toContain("--fleet needs followers");
+  });
+
+  test("update shows skills.sh only the skills it updates, seeded from the committed host lock", () => {
     const f = fixture();
     const baseline = join(f.host, "vendor", "kitlangton", "effect");
     const live = join(f.home, ".agents", "skills", "effect");
@@ -1903,9 +2053,14 @@ printf '%s\\n' '# beta upstream' > "$HOME/.agents/skills/beta/SKILL.md"
 
     if (result.exitCode !== 0) throw new Error(`${result.stderr.toString()}\n${result.stdout.toString()}`);
     const seen = JSON.parse(readFileSync(join(f.home, "seen-skill-lock.json"), "utf8"));
+    expect(Object.keys(seen.skills)).toEqual(["effect"]);
     expect(seen.skills.effect.source).toBe("kitlangton/skills");
-    expect(seen.skills.foreign.sourceType).toBe("local");
     expect(seen.dismissed.notice).toBe(true);
+    // The entries set aside for the run are back afterwards.
+    const after = JSON.parse(readFileSync(join(f.home, ".agents", ".skill-lock.json"), "utf8"));
+    expect(after.skills.foreign.sourceType).toBe("local");
+    expect(after.skills.effect.source).toBe("kitlangton/skills");
+    expect(after.dismissed.notice).toBe(true);
     expect(result.stdout.toString()).toContain("no changes: all live copies still match the vendored baselines");
   });
 
@@ -2048,5 +2203,59 @@ printf '%s\\n' '# beta upstream' > "$HOME/.agents/skills/beta/SKILL.md"
     expect(stateAt(f.statePath).projectLinks).toEqual([]);
     expect(() => lstatSync(join(project, ".agents", "skills", "foo"))).toThrow();
     expect(() => lstatSync(join(project, ".claude", "skills", "foo"))).toThrow();
+  });
+
+  /** Two linked projects: `gone` deleted afterwards (a removed worktree), `moved` left with a symlink to a folder the catalog no longer has. */
+  function brokenLinks(f: ReturnType<typeof fixture>) {
+    const gone = join(f.root, "removed-worktree");
+    const moved = join(f.root, "app");
+    mkdirSync(gone, { recursive: true });
+    mkdirSync(moved, { recursive: true });
+    expect(runCli(f.host, f.home, ["link", "foo", gone, "--symlink", "--no-exclude"]).exitCode).toBe(0);
+    expect(runCli(f.host, f.home, ["link", "bar", moved, "--symlink", "--no-exclude"]).exitCode).toBe(0);
+    rmSync(gone, { recursive: true });
+    const barLink = join(moved, ".agents", "skills", "bar");
+    rmSync(barLink);
+    symlinkSync(join(f.host, "vendor", "someone", "bar"), barLink);
+    return { gone, moved, barLink };
+  }
+
+  test("links --check names a deleted project and a stale symlink, and --prune forgets only the deleted project", () => {
+    const f = fixture();
+    const { gone, moved } = brokenLinks(f);
+
+    const checked = stripAnsi(runCli(f.host, f.home, ["links", "--check"]).stdout.toString());
+    expect(checked).toContain(`foo -> ${gone} (symlink) [project-gone]`);
+    expect(checked).toContain(`bar -> ${moved} (symlink) [stale-link]`);
+    expect(checked).toContain("run `slinky links --prune`");
+
+    const preview = runCli(f.host, f.home, ["links", "--prune", "--dry-run"]);
+    expect(stripAnsi(preview.stdout.toString())).toContain(`would forget foo -> ${gone} (project no longer exists)`);
+    expect(stateAt(f.statePath).projectLinks).toHaveLength(2);
+
+    const pruned = runCli(f.host, f.home, ["links", "--prune"]);
+    expect(pruned.exitCode).toBe(0);
+    expect(stripAnsi(pruned.stdout.toString())).toContain(`forgot foo -> ${gone}`);
+    expect(stateAt(f.statePath).projectLinks.map((link) => link.skill)).toEqual(["bar"]);
+    expect(runCli(f.host, f.home, ["links", "--dry-run"]).exitCode).toBe(1);
+  });
+
+  test("sync points a symlink left by a catalog move at the skill's new folder and mentions deleted projects", () => {
+    const f = fixture();
+    initializeGitFixture(f.host, f.home);
+    const { moved, barLink } = brokenLinks(f);
+
+    const preview = stripAnsi(runCli(f.host, f.home, ["sync", "--dry-run"]).stdout.toString());
+    expect(preview).toContain(`would point the stale bar symlink in ${moved} at skills/bar`);
+    expect(readlinkSync(barLink)).toBe(join(f.host, "vendor", "someone", "bar"));
+
+    const synced = runCli(f.host, f.home, ["sync"]);
+
+    expect(synced.exitCode, synced.stderr.toString() + synced.stdout.toString()).toBe(0);
+    const out = stripAnsi(synced.stdout.toString());
+    expect(out).toContain(`bar: pointed the stale symlink in ${moved} at skills/bar`);
+    expect(out).toContain("1 link(s) point at projects that no longer exist; `slinky links --prune` forgets them");
+    expect(readlinkSync(barLink)).toBe(join(f.host, "skills", "bar"));
+    expect(stripAnsi(runCli(f.host, f.home, ["links", "--check"]).stdout.toString())).toContain(`bar -> ${moved} (symlink) [ok]`);
   });
 });

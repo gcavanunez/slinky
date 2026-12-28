@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Cause, Effect, Exit, Layer, Schema } from "effect";
 import { Manifest, ProjectLink, State, stateVersion, version } from "../domain/model.ts";
-import { applyUnlink, checkLink, isGlobalStoreProject, linkSkill, prepareUnlink, unlinkSkill } from "./linker.ts";
+import { applyUnlink, checkLink, isGlobalStoreProject, leftoverExcludes, linkSkill, prepareUnlink, unlinkSkill } from "./linker.ts";
 import { HostRepo, hostRepoPaths, Paths, RepoResolution } from "./paths.ts";
 
 const REPO = "/repo";
@@ -246,6 +246,32 @@ describe("hiding from git in worktrees", () => {
     expect(ignored(worktree, ".agents/skills/foo")).toBe(true);
   });
 
+  test("reports, and leaves in place, the exclude lines a removed worktree's link left behind", () => {
+    const {
+      exclude,
+      worktrees: [kept = ""],
+    } = repoWithWorktrees("kept");
+    // Kept inside the main checkout (repo/worktrees/<name>), so the repository above the deleted path is the one it belonged to.
+    const main = dirname(dirname(dirname(exclude)));
+    const removed = join(main, "worktrees", "removed");
+    git(main, "worktree", "add", "-q", "-b", "removed", removed);
+    const { manifest } = fixtures(removed);
+    const options = { mode: "symlink", gitExclude: true, claude: false } as const;
+    const linkedKept = run(linkSkill(manifest, emptyState(), { ...options, skill: "foo", project: kept }));
+    const linkedBoth = run(linkSkill(manifest, linkedKept.state, { ...options, skill: "foo", project: removed }));
+    rmSync(removed, { recursive: true, force: true });
+    git(main, "worktree", "prune");
+    const remaining = { ...linkedBoth.state, projectLinks: [linkedKept.link] };
+
+    // Another worktree still claims the line, so nothing is reported.
+    expect(leftoverExcludes(linkedBoth.link, remaining)).toBeUndefined();
+    const alone = { ...linkedBoth.state, projectLinks: [] };
+    const leftover = leftoverExcludes(linkedBoth.link, alone);
+    expect(leftover?.lines).toEqual(["/.agents/skills/foo"]);
+    expect(leftover?.file).toBe(realpathSync(exclude));
+    expect(readFileSync(exclude, "utf8")).toContain("/.agents/skills/foo\n");
+  });
+
   test("keeps a shared exclude line until the last worktree using it unlinks", () => {
     const {
       exclude,
@@ -324,6 +350,36 @@ describe("relinking over a recorded link", () => {
 
     expect(result.link.targets).toEqual([".agents/skills/foo"]);
     expect(readFileSync(join(claude, "user-file.txt"), "utf8")).toBe("keep me");
+  });
+});
+
+describe("link health", () => {
+  test("a link whose project folder was deleted is project-gone", () => {
+    const root = mkdtempSync(join(tmpdir(), "slinky-link-"));
+    roots.push(root);
+    const { manifest, link } = fixtures(join(root, "removed-worktree"));
+
+    expect(checkLink(manifest, link, REPO)).toBe("project-gone");
+  });
+
+  test("a symlink pointing at nothing is stale-link; one pointing at another folder is drifted-local", () => {
+    const project = mkdtempSync(join(tmpdir(), "slinky-link-"));
+    roots.push(project);
+    const target = join(project, ".agents", "skills", "foo");
+    mkdirSync(join(project, ".agents", "skills"), { recursive: true });
+    const { manifest, state, link } = fixtures(project);
+
+    symlinkSync(join(project, "old-catalog-folder"), target);
+    expect(checkLink(manifest, link, REPO)).toBe("stale-link");
+    // It holds nothing, so unlink removes it without --force.
+    const prepared = run(prepareUnlink(manifest, state, "foo", project));
+    expect(prepared.state.projectLinks).toEqual([]);
+
+    rmSync(target);
+    mkdirSync(join(project, "elsewhere"));
+    symlinkSync(join(project, "elsewhere"), target);
+    expect(checkLink(manifest, link, REPO)).toBe("drifted-local");
+    expect(failureMessage(prepareUnlink(manifest, state, "foo", project))).toContain("replaced or retargeted");
   });
 });
 
