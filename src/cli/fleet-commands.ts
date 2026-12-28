@@ -1,9 +1,9 @@
 import { Effect, Option } from "effect";
 import { Argument, Command, Flag } from "effect/unstable/cli";
-import { removeFollower, saveFollower, syncFleet } from "../lib/fleet.ts";
+import { removeFollower, saveFollower, syncFleet, upgradeFleet } from "../lib/fleet.ts";
 import { Paths } from "../lib/paths.ts";
 import { c, pad, renderConvergenceEvent } from "./render.ts";
-import { dryRunFlag, withRepo } from "./shared.ts";
+import { dryRunFlag, switchFlag, withRepo } from "./shared.ts";
 
 const fleetList = Effect.gen(function* () {
   const paths = yield* Paths;
@@ -16,6 +16,7 @@ const fleetList = Effect.gen(function* () {
   for (const member of fleet) {
     const command = member.command === undefined ? "" : c.dim(`  (runs ${member.command})`);
     console.log(`${pad(member.name, width)}${member.ssh}${command}`);
+    if (member.upgrade !== undefined) console.log(c.dim(`${pad("", width)}upgrade: ${member.upgrade}`));
   }
 });
 
@@ -26,15 +27,30 @@ const fleetAddCommand = Command.make(
     ssh: Argument.string("ssh-target"),
     command: Flag.string("command").pipe(
       Flag.optional,
-      Flag.withDescription('Remote command that runs slinky when it is not on the non-interactive ssh PATH (e.g. "~/.bun/bin/slinky")'),
+      Flag.withDescription('Remote command that runs slinky when it is not on the non-interactive ssh PATH (e.g. "~/.bun/bin/slinky"); "" goes back to `slinky`'),
+    ),
+    upgrade: Flag.string("upgrade").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        'Remote command that installs this machine\'s slinky release for `fleet upgrade`, {version} standing for it (e.g. "npm install -g @gcavanunez/slinky@{version}"); "" removes it',
+      ),
     ),
   },
-  ({ name, ssh, command }) =>
+  ({ name, ssh, command, upgrade }) =>
     Effect.gen(function* () {
-      const saved = yield* saveFollower({ name, ssh, command: Option.getOrUndefined(command) });
+      const saved = yield* saveFollower({ name, ssh, command: Option.getOrUndefined(command), upgrade: Option.getOrUndefined(upgrade) });
       console.log(`${saved.replaced ? "updated" : "added"} follower ${c.bold(saved.member.name)} -> ${saved.member.ssh}`);
     }),
-).pipe(Command.withDescription("Register (or update) a follower this machine syncs over ssh"));
+).pipe(Command.withDescription("Register a follower this machine syncs over ssh, or update one (options left out keep their stored values)"));
+
+const fleetUpgradeCommand = Command.make(
+  "upgrade",
+  {
+    dryRun: dryRunFlag,
+    only: Argument.string("follower").pipe(Argument.variadic({ min: 0 })),
+  },
+  ({ dryRun, only }) => upgradeFleet({ dryRun, only, onEvent: renderConvergenceEvent }).pipe(Effect.asVoid),
+).pipe(Command.withDescription("Bring every follower's slinky to this machine's release with its upgrade command, then confirm each version"));
 
 const fleetRemoveCommand = Command.make("remove", { name: Argument.string("name") }, ({ name }) =>
   Effect.gen(function* () {
@@ -47,18 +63,19 @@ const fleetSyncCommand = Command.make(
   "sync",
   {
     dryRun: dryRunFlag,
+    upgrade: switchFlag("upgrade", "Before a follower pulls, upgrade its slinky when it is older than this machine's (see `fleet upgrade`)"),
     only: Argument.string("follower").pipe(Argument.variadic({ min: 0 })),
   },
-  ({ dryRun, only }) =>
+  ({ dryRun, upgrade, only }) =>
     withRepo(
       Effect.gen(function* () {
         console.log(c.bold("LEADER"));
-        yield* syncFleet({ dryRun, only, onEvent: renderConvergenceEvent });
+        yield* syncFleet({ dryRun, only, upgrade, onEvent: renderConvergenceEvent });
       }),
     ),
 ).pipe(Command.withDescription("Sync and push this machine, then have every follower pull, reconcile, and restore over ssh"));
 
 export const fleetCommand = Command.make("fleet", {}, () => fleetList).pipe(
-  Command.withDescription("List the followers this machine leads, or register, remove, and sync them"),
-  Command.withSubcommands([fleetAddCommand, fleetRemoveCommand, fleetSyncCommand]),
+  Command.withDescription("List the followers this machine leads, or register, remove, sync, and upgrade them"),
+  Command.withSubcommands([fleetAddCommand, fleetRemoveCommand, fleetSyncCommand, fleetUpgradeCommand]),
 );

@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AppProps } from "./app.tsx";
+import type { SlinkyConfig } from "../domain/model.ts";
 import type { UpstreamStatus } from "../lib/update.ts";
 import type { RunResult } from "./runtime.ts";
 
@@ -720,6 +721,7 @@ function fleetHarness(fleet: ReadonlyArray<{ name: string; ssh: string; command?
   process.env.PATH = `${bin}:${originalPath ?? ""}`;
   return {
     config: () => JSON.parse(readFileSync(configPath, "utf8")),
+    writeConfig: (next: SlinkyConfig) => writeFileSync(configPath, `${JSON.stringify(next)}\n`),
     restore: () => {
       process.env.PATH = originalPath;
       rmSync(configPath, { force: true });
@@ -773,6 +775,9 @@ test("m registers, checks, edits, and removes followers", async () => {
       await act(() => Bun.sleep(50));
     }
 
+    // The form has no upgrade field, so saving it must keep the one set with `fleet add --upgrade`.
+    const upgrade = "npm install -g @gcavanunez/slinky@{version}";
+    harness.writeConfig({ ...harness.config(), fleet: [{ ...harness.config().fleet[0], upgrade }] });
     await press("e");
     await setup.waitForFrame((value) => value.includes("Edit box"));
     await input(async () => {
@@ -785,7 +790,7 @@ test("m registers, checks, edits, and removes followers", async () => {
       await Bun.sleep(30);
     });
     await setup.waitForFrame((value) => value.includes("box.localx"));
-    expect(harness.config().fleet).toEqual([{ name: "box", ssh: "box.localx", command: "echo slinky 1.2.3 #" }]);
+    expect(harness.config().fleet).toEqual([{ name: "box", ssh: "box.localx", command: "echo slinky 1.2.3 #", upgrade }]);
 
     await press("d");
     await setup.waitForFrame((value) => value.includes("Remove box?"));

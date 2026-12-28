@@ -1,0 +1,5 @@
+---
+"@gcavanunez/slinky": minor
+---
+
+`slinky fleet upgrade [follower...] [--dry-run]` brings every follower's slinky to the leader's release. Each follower records how it installs slinky with `slinky fleet add <name> <ssh-target> --upgrade <command>`, where `{version}` stands for the leader's version (an npm install, or a checkout's `git pull` and `bun install`). The command reads each follower's version, runs its upgrade command when it is older, and confirms the version afterwards, exiting non-zero naming every follower left on another version. `fleet sync` now reads each follower's version before it pulls, warns about one that differs from the leader's, and tries an unreachable follower once instead of twice; `fleet sync --upgrade` upgrades older followers first. Running `fleet add` again for a registered follower now keeps the options you leave out (`--command ""` removes one), so the TUI's follower form keeps a follower's upgrade command. Upgrade the leader before recording an upgrade command: older releases reject the field in the config file.

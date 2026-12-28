@@ -263,12 +263,16 @@ When one machine (the leader) can push and reach the others over ssh, keep the r
 
 ```bash
 slinky fleet                               # followers recorded in this machine's config
-slinky fleet add <name> <ssh-target> [--command <remote-slinky>]
+slinky fleet add <name> <ssh-target> [--command <remote-slinky>] [--upgrade <remote-command>]
 slinky fleet sync --dry-run
-slinky fleet sync [follower...]
+slinky fleet sync [follower...] [--upgrade]
+slinky fleet upgrade --dry-run
+slinky fleet upgrade [follower...]
 ```
 
-`fleet sync` runs `sync` on the leader and pushes, then runs `slinky sync --follower` on each follower over ssh in parallel. `sync --follower` pulls, reconciles, and restores vendor drift but never saves; it fails on a dirty worktree instead of committing. Treat `fleet sync` like `sync`: it restores vendor drift on every follower, so preview it first. A failing follower is reported without stopping the others.
+`fleet sync` runs `sync` on the leader and pushes, then runs `slinky sync --follower` on each follower over ssh in parallel. `sync --follower` pulls, reconciles, and restores vendor drift but never saves; it fails on a dirty worktree instead of committing. Treat `fleet sync` like `sync`: it restores vendor drift on every follower, so preview it first. A failing follower is reported without stopping the others. Each follower's slinky version is read first, and one that differs from the leader's gets a warning line.
+
+`fleet upgrade` brings each follower's slinky to the leader's release, never past it, by running the follower's recorded `--upgrade` command over ssh (`{version}` is replaced with the leader's version), then confirms the version it reports. It exits non-zero naming followers left on another version. `fleet sync --upgrade` does the same before each follower pulls. Run `fleet upgrade --dry-run` first; it shows each follower's version and the command that would run. Re-running `fleet add` for a registered follower keeps options left out; `--command ""` or `--upgrade ""` removes one.
 
 ## Project Links
 

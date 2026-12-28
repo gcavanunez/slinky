@@ -1288,6 +1288,14 @@ exec sh -c "$1"
       { name: "devbox", ssh: "devbox.tail.ts.net" },
       { name: "pi", ssh: "pi.local", command: "~/.bun/bin/slinky" },
     ]);
+    // Adding a follower again keeps the options left out, and "" removes one.
+    const upgrade = "cd ~/slinky && git pull --ff-only";
+    expect(runCli(f.host, f.home, ["fleet", "add", "pi", "pi.local", "--upgrade", upgrade]).exitCode).toBe(0);
+    expect(configAt(f.home).fleet[1]).toEqual({ name: "pi", ssh: "pi.local", command: "~/.bun/bin/slinky", upgrade });
+    expect(stripAnsi(runCli(f.host, f.home, ["fleet"]).stdout.toString())).toContain(`upgrade: ${upgrade}`);
+    expect(runCli(f.host, f.home, ["fleet", "add", "pi", "pi.local", "--command", "", "--upgrade", ""]).exitCode).toBe(0);
+    expect(configAt(f.home).fleet[1]).toEqual({ name: "pi", ssh: "pi.local" });
+    expect(runCli(f.host, f.home, ["fleet", "add", "pi", "pi.local", "--command", "~/.bun/bin/slinky"]).exitCode).toBe(0);
     expect(configAt(f.home).editor).toBe("code -w");
     expect(runCli(f.host, f.home, ["init", f.host]).exitCode).toBe(0);
     expect(configAt(f.home).fleet).toHaveLength(2);
@@ -1313,7 +1321,8 @@ exec sh -c "$1"
     const { leader, follower, followerHome } = leaderWithFollower("fan-out");
     expect(runCli(leader.host, leader.home, ["init", leader.host]).exitCode).toBe(0);
     expect(runCli(leader.host, leader.home, ["fleet", "add", "box", "box.local", "--command", remoteSlinky(follower, followerHome)]).exitCode).toBe(0);
-    expect(runCli(leader.host, leader.home, ["fleet", "add", "gone", "gone.local", "--command", "exit 255"]).exitCode).toBe(0);
+    // ssh's own exit status when it cannot connect; `#` keeps the subcommand from reaching `exit`.
+    expect(runCli(leader.host, leader.home, ["fleet", "add", "gone", "gone.local", "--command", "exit 255 #"]).exitCode).toBe(0);
     writeFileSync(join(leader.host, "skills", "foo", "SKILL.md"), "# foo v2 from the leader\n");
     const ssh = { PATH: `${fakeSsh(leader.root)}:${process.env.PATH ?? ""}` };
 
@@ -1330,8 +1339,87 @@ exec sh -c "$1"
     expect(synced.stdout.toString()).toContain("pushed catalog to origin/main");
     expect(headOf(follower)).toBe(headOf(leader.host));
     expect(readFileSync(join(followerHome, ".agents", "skills", "foo", "SKILL.md"), "utf8")).toBe("# foo v2 from the leader\n");
-    expect(readFileSync(join(leader.root, "ssh-destinations"), "utf8").trim().split("\n").sort()).toEqual(["box.local", "box.local", "gone.local"]);
+    // Each follower is asked its version, then pulls; the unreachable one is tried once, not twice.
+    expect(readFileSync(join(leader.root, "ssh-destinations"), "utf8").trim().split("\n").sort()).toEqual(["box.local", "box.local", "box.local", "box.local", "gone.local"]);
   }, 60_000);
+
+  test("fleet upgrade brings older followers to this machine's release and names the ones it could not", () => {
+    const f = fixture();
+    expect(runCli(f.host, f.home, ["init", f.host]).exitCode).toBe(0);
+    const current = packageJson.version;
+    const versionFile = join(f.root, "old-version");
+    writeFileSync(versionFile, "slinky 0.0.1\n");
+    const add = (...args: string[]) => expect(runCli(f.host, f.home, ["fleet", "add", ...args]).exitCode).toBe(0);
+    // `version` reads the file, and the upgrade command rewrites it, {version} filled in.
+    add("old", "old.local", "--command", `cat '${versionFile}' #`, "--upgrade", `printf 'slinky %s\\n' {version} > '${versionFile}'`);
+    add("same", "same.local", "--command", `echo slinky ${current} #`);
+    add("manual", "manual.local", "--command", "echo 0.0.1 #");
+    add("gone", "gone.local", "--command", "exit 255 #", "--upgrade", "true");
+    add("stuck", "stuck.local", "--command", "echo 0.0.1 #", "--upgrade", "echo 'npm error 404 Not Found' >&2; exit 3");
+    const ssh = { PATH: `${fakeSsh(f.root)}:${process.env.PATH ?? ""}` };
+
+    const preview = runCli(f.host, f.home, ["fleet", "upgrade", "--dry-run"], ssh);
+
+    const previewOut = stripAnsi(preview.stdout.toString());
+    expect(preview.exitCode).toBe(1);
+    expect(previewOut).toContain(`old: slinky 0.0.1 -> ${current}, would run: printf 'slinky %s\\n' ${current} > '${versionFile}'`);
+    expect(previewOut).toContain(`same: slinky ${current}, current`);
+    expect(previewOut).toContain(`manual: slinky 0.0.1, the leader runs ${current}; set its upgrade command with \`slinky fleet add manual manual.local --upgrade <command>\``);
+    expect(previewOut).toContain("gone: could not reach it over ssh");
+    expect(preview.stderr.toString()).toContain(`2 of 5 follower(s) not on slinky ${current}: manual, gone`);
+    expect(readFileSync(versionFile, "utf8")).toBe("slinky 0.0.1\n");
+
+    const upgraded = runCli(f.host, f.home, ["fleet", "upgrade"], ssh);
+
+    const out = stripAnsi(upgraded.stdout.toString());
+    expect(upgraded.exitCode).toBe(1);
+    expect(out).toContain(`old: slinky 0.0.1 -> ${current}, upgraded`);
+    expect(out).toContain("stuck: still on slinky 0.0.1; the upgrade command exited with 3");
+    expect(out).toContain("  npm error 404 Not Found");
+    expect(upgraded.stderr.toString()).toContain(`3 of 5 follower(s) not on slinky ${current}: manual, gone, stuck`);
+    expect(readFileSync(versionFile, "utf8")).toBe(`slinky ${current}\n`);
+
+    const settled = runCli(f.host, f.home, ["fleet", "upgrade", "old", "same"], ssh);
+
+    expect(settled.exitCode, failed(settled)).toBe(0);
+    expect(stripAnsi(settled.stdout.toString())).toContain(`2 follower(s) on slinky ${current}`);
+  });
+
+  test("fleet sync reports a follower on an older slinky, and --upgrade brings it up to date before it pulls", () => {
+    const { leader, follower, followerHome } = leaderWithFollower("versions");
+    expect(runCli(leader.host, leader.home, ["init", leader.host]).exitCode).toBe(0);
+    const current = packageJson.version;
+    // A follower whose `slinky version` answers from a file; every other subcommand is the real CLI.
+    const versionFile = join(leader.root, "follower-version");
+    writeFileSync(versionFile, "slinky 0.0.1\n");
+    const wrapper = join(leader.root, "follower-slinky");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\nif [ "$1" = version ]; then cat '${versionFile}'; exit 0; fi\nexec env HOME='${followerHome}' SLINKY_REPO='${follower}' '${process.execPath}' '${join(import.meta.dir, "cli.ts")}' "$@"\n`,
+    );
+    chmodSync(wrapper, 0o755);
+    expect(runCli(leader.host, leader.home, ["fleet", "add", "box", "box.local", "--command", wrapper]).exitCode).toBe(0);
+    const ssh = { PATH: `${fakeSsh(leader.root)}:${process.env.PATH ?? ""}` };
+
+    const warned = runCli(leader.host, leader.home, ["fleet", "sync"], ssh);
+
+    if (warned.exitCode !== 0) throw new Error(failed(warned));
+    expect(stripAnsi(warned.stdout.toString())).toContain(`box: slinky 0.0.1, the leader runs ${current}; set its upgrade command with`);
+    expect(headOf(follower)).toBe(headOf(leader.host));
+
+    expect(runCli(leader.host, leader.home, ["fleet", "add", "box", "box.local", "--upgrade", `printf 'slinky %s\\n' {version} > '${versionFile}'`]).exitCode).toBe(0);
+    expect(configAt(leader.home).fleet[0].command).toBe(wrapper);
+    const preview = runCli(leader.host, leader.home, ["fleet", "sync", "--upgrade", "--dry-run"], ssh);
+    expect(stripAnsi(preview.stdout.toString())).toContain(`box: slinky 0.0.1 -> ${current}, would run: printf`);
+    expect(readFileSync(versionFile, "utf8")).toBe("slinky 0.0.1\n");
+
+    const upgraded = runCli(leader.host, leader.home, ["fleet", "sync", "--upgrade"], ssh);
+
+    if (upgraded.exitCode !== 0) throw new Error(failed(upgraded));
+    expect(stripAnsi(upgraded.stdout.toString())).toContain(`box: slinky 0.0.1 -> ${current}, upgraded`);
+    expect(readFileSync(versionFile, "utf8")).toBe(`slinky ${current}\n`);
+    expect(stripAnsi(runCli(leader.host, leader.home, ["fleet", "sync"], ssh).stdout.toString())).not.toContain("box: slinky");
+  }, 90_000);
 
   test("update --fleet saves what it accepted and syncs every follower", () => {
     const leader = fixture();

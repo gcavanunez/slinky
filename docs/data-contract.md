@@ -179,11 +179,11 @@ A leader machine also records its followers:
 {
   "fleet": [
     { "name": "devbox", "ssh": "me@devbox.tail1234.ts.net" },
-    { "name": "pi", "ssh": "pi.local", "command": "~/.bun/bin/slinky" }
+    { "name": "pi", "ssh": "pi.local", "command": "~/.bun/bin/slinky", "upgrade": "npm install -g @gcavanunez/slinky@{version}" }
   ]
 }
 ```
 
-`fleet` is optional and keeps registration order. Names are unique and use letters, digits, `.`, `_`, and `-`. `ssh` is an ssh destination without whitespace or a leading dash. `command` is an optional remote shell command that stands in for `slinky` when it is not on the non-interactive ssh `PATH`. Removing the last follower removes the property.
+`fleet` is optional and keeps registration order. Names are unique and use letters, digits, `.`, `_`, and `-`. `ssh` is an ssh destination without whitespace or a leading dash. `command` is an optional remote shell command that stands in for `slinky` when it is not on the non-interactive ssh `PATH`. `upgrade` is an optional nonblank remote shell command that `fleet upgrade` runs to install the leader's release; each `{version}` in it is replaced with that version. Releases before 0.10.0 reject a config file that contains `upgrade`; only the leader's config holds the fleet, so upgrade the leader before setting one. Removing the last follower removes the property.
 
 `diffPager` is optional and accepts `hunk` or `delta`. `editor` is an optional nonblank command specification, including arguments. `theme` is an optional TUI palette id (the `t` picker in the TUI lists them, e.g. `nord`, `catppuccin-latte`); absent means `slinky`. Clearing any of these settings removes its property rather than writing `null` or `"none"`. The editor resolves from the configured value, then `$VISUAL`, `$EDITOR`, and finally `nvim`. `SLINKY_REPO` can override the configured host for one invocation.

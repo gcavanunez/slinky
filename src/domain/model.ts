@@ -345,6 +345,12 @@ export const FleetMember = Schema.Struct({
   ssh: SshTarget,
   /** Remote shell command that runs slinky. Absent means `slinky` on the remote PATH. */
   command: Schema.optional(Schema.NonEmptyString.check(Schema.makeFilter((value) => value.trim() !== "", { expected: "a non-blank remote command" }))),
+  /**
+   * Remote shell command that installs the leader's slinky release, `{version}` standing for its
+   * version (`npm install -g @gcavanunez/slinky@{version}`, a checkout's `git pull`). Absent means
+   * `fleet upgrade` only reports the follower's version.
+   */
+  upgrade: Schema.optional(Schema.NonEmptyString.check(Schema.makeFilter((value) => value.trim() !== "", { expected: "a non-blank upgrade command" }))),
 });
 export type FleetMember = typeof FleetMember.Type;
 

@@ -27,7 +27,7 @@ import { addSkillFromSource, parseSkillsAddSource } from "../lib/skills-add.ts";
 import { adoptForeignSkill } from "../lib/foreign-adoption.ts";
 import { defaultForkName, forkSkill } from "../lib/fork.ts";
 import { syncCatalog } from "../lib/convergence.ts";
-import { checkFollower, removeFollower, saveFollower, syncFleet } from "../lib/fleet.ts";
+import { checkFollower, parseSlinkyVersion, removeFollower, saveFollower, syncFleet } from "../lib/fleet.ts";
 import { Paths } from "../lib/paths.ts";
 import type { ConvergenceEvent } from "../lib/convergence.ts";
 import { compareWithUpstream, tryGitAsync } from "../lib/git.ts";
@@ -1157,15 +1157,7 @@ export function App({ clipboard, checkForUpstream = defaultCheckForUpstream }: A
       void runPromiseResult(checkFollower(member)).then((outcome) => {
         if (!outcome.ok) setCheck(member.name, { kind: "failed", detail: outcome.message });
         else if (outcome.value.status === 0)
-          setCheck(member.name, {
-            kind: "ok",
-            version:
-              outcome.value.output
-                .trim()
-                .split("\n")
-                .at(-1)
-                ?.replace(/^slinky\s+/, "") ?? "",
-          });
+          setCheck(member.name, { kind: "ok", version: parseSlinkyVersion(outcome.value.output) ?? outcome.value.output.trim().split("\n").at(-1) ?? "" });
         else setCheck(member.name, { kind: "failed", detail: outcome.value.output.trim() || `ssh exited with ${outcome.value.status ?? "no status"}` });
       });
     }

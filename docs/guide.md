@@ -159,10 +159,26 @@ slinky fleet add pi pi.local --command "~/.bun/bin/slinky"   # slinky is not on 
 slinky fleet                                                 # list followers
 slinky fleet sync --dry-run                                  # preview the leader and every follower
 slinky fleet sync                                            # or: slinky fleet sync devbox pi
+slinky fleet upgrade                                         # bring every follower to this machine's slinky
 slinky fleet remove pi
 ```
 
-`fleet sync` runs a full `sync` on the leader (save, pull, reconcile, restore), then pushes any commits the upstream does not have. After that it runs `ssh -o BatchMode=yes <target> slinky sync --follower` on every selected follower at once. Each follower's output appears under its name. The command exits non-zero if any follower failed, but one unreachable follower never stops the others. If the leader fails, nothing is pushed and no follower is contacted.
+Running `fleet add` again for a registered follower updates it. Options you leave out keep their stored values, and an empty value (`--command ""`) removes one.
+
+`fleet sync` runs a full `sync` on the leader (save, pull, reconcile, restore), then pushes any commits the upstream does not have. After that, on every selected follower at once, it asks `slinky version` over ssh and then runs `ssh -o BatchMode=yes <target> slinky sync --follower`. Each follower's output appears under its name, followed by a warning when its slinky is older or newer than the leader's. `fleet sync --upgrade` upgrades an older follower first, as `fleet upgrade` does. The command exits non-zero if any follower failed, but one unreachable follower never stops the others, and one ssh cannot reach is tried once rather than twice. If the leader fails, nothing is pushed and no follower is contacted.
+
+#### Upgrading followers
+
+Followers install slinky in different ways, so each one records the command that upgrades it, with `{version}` standing for the leader's version:
+
+```bash
+slinky fleet add devbox me@devbox.tail1234.ts.net --upgrade "npm install -g @gcavanunez/slinky@{version}"
+slinky fleet add pi pi.local --upgrade "cd ~/code/slinky && git pull --ff-only && ~/.bun/bin/bun install --frozen-lockfile"
+slinky fleet upgrade --dry-run      # each follower's version, and the command that would run
+slinky fleet upgrade                # or: slinky fleet upgrade devbox
+```
+
+`fleet upgrade` brings followers to the leader's own release, never past it, so upgrade the leader first. On every selected follower at once, it reads `slinky version`. If the follower is older, it runs the upgrade command over ssh and then reads the version again. A follower counts as upgraded only when it then reports the leader's version. The command exits non-zero naming every follower that is not on that version: unreachable, without an upgrade command, newer than the leader, or still old after its command ran. The end of a failed command's output is shown under its name. The upgrade command runs in the follower's non-interactive ssh shell, so give full paths to tools that are not on that `PATH`. A release can take several minutes to reach npm after it is published, and an npm upgrade run before then fails until it does.
 
 `slinky sync --follower` is the follower step, and you can also run it on its own. It skips the save phase: it requires a clean worktree, pulls the upstream catalog, reconciles, and restores live vendor drift exactly as `sync` does. It never commits, so catalog edits made on a follower are reported rather than published. Which skills are on is shared through a profile. On the leader, edit it with `slinky profile add fleet <skill...>` and `slinky profile remove fleet <skill...>`; the next `fleet sync` commits the manifest change and every follower that runs `slinky profile apply fleet` once picks it up. A follower that needs to differ runs `slinky enable` or `slinky disable` as usual: the change is recorded for that machine only (never committed), and the machine keeps following the rest of the profile. `slinky profile apply fleet` drops those changes again, and `slinky profile promote` moves them into the shared profile. Under a profile, a newly catalogued skill stays off until it is added to the profile.
 
@@ -349,9 +365,10 @@ slinky sync --follower [--dry-run]    # pull, reconcile, restore; never save
 slinky pull [--dry-run] [--force]
 slinky push [--dry-run]
 slinky fleet                          # list followers this machine leads
-slinky fleet add <name> <ssh-target> [--command <remote-slinky>]
+slinky fleet add <name> <ssh-target> [--command <remote-slinky>] [--upgrade <remote-command>]
 slinky fleet remove <name>
-slinky fleet sync [follower...] [--dry-run]   # sync + push here, then sync --follower over ssh
+slinky fleet sync [follower...] [--dry-run] [--upgrade]   # sync + push here, then sync --follower over ssh
+slinky fleet upgrade [follower...] [--dry-run]            # bring followers to this machine's slinky
 slinky enable <skill...>
 slinky autoinvoke <skill> <on|off|inherit> [--profile <name>] [--dry-run]
 slinky disable <skill...> [--force]

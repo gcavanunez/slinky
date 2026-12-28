@@ -55,6 +55,7 @@ To keep other machines current without logging into each one, register them on t
 ```bash
 slinky fleet add devbox me@devbox          # once per follower
 slinky fleet sync                          # sync + push here, then each follower pulls and restores
+slinky fleet upgrade                       # bring each follower to this machine's slinky release
 ```
 
 The [guide](docs/guide.md#fleet) covers the details.
